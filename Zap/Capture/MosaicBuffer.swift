@@ -41,29 +41,27 @@ enum MosaicBuffer {
             var x = area.x
             while x < area.x + area.width {
                 let blockWidth = min(block, area.x + area.width - x)
-                var sum = [Int](repeating: 0, count: 4)
-                var count = 0
+                var red = 0, green = 0, blue = 0, alpha = 0
                 for row in y..<(y + blockHeight) {
                     let rowStart = row * bytesPerRow + x * 4
                     for column in 0..<blockWidth {
                         let index = rowStart + column * 4
-                        sum[0] += Int(pixels[index])
-                        sum[1] += Int(pixels[index + 1])
-                        sum[2] += Int(pixels[index + 2])
-                        sum[3] += Int(pixels[index + 3])
-                        count += 1
+                        red += Int(pixels[index])
+                        green += Int(pixels[index + 1])
+                        blue += Int(pixels[index + 2])
+                        alpha += Int(pixels[index + 3])
                     }
                 }
-                guard count > 0 else { break }
-                let average = sum.map { UInt8($0 / count) }
+                let count = blockWidth * blockHeight
+                let average = (UInt8(red / count), UInt8(green / count), UInt8(blue / count), UInt8(alpha / count))
                 for row in y..<(y + blockHeight) {
                     let rowStart = row * bytesPerRow + x * 4
                     for column in 0..<blockWidth {
                         let index = rowStart + column * 4
-                        pixels[index] = average[0]
-                        pixels[index + 1] = average[1]
-                        pixels[index + 2] = average[2]
-                        pixels[index + 3] = average[3]
+                        pixels[index] = average.0
+                        pixels[index + 1] = average.1
+                        pixels[index + 2] = average.2
+                        pixels[index + 3] = average.3
                     }
                 }
                 x += blockWidth

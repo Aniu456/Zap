@@ -16,9 +16,13 @@ final class PaletteController: ObservableObject {
     @Published var query: String = "" {
         didSet {
             guard query != oldValue else { return }
+            pendingCommit?.cancel()
             closePreview()
             selectedIndex = 0
-            if mode == .clipboard { updateVisibleClips(ClipboardStore.shared.ranked(matching: query).map(\.id)) }
+            if mode == .clipboard {
+                ClipboardStore.shared.search(query)
+                updateVisibleClips(ClipboardStore.shared.visibleRows.map(\.id))
+            }
         }
     }
     let scrollRequests = PassthroughSubject<Int, Never>()
@@ -44,7 +48,7 @@ final class PaletteController: ObservableObject {
     }
 
     func selectAllClips() {
-        let ids = ClipboardStore.shared.ranked(matching: query).map(\.id)
+        let ids = ClipboardStore.shared.visibleRows.map(\.id)
         guard !ids.isEmpty else { return }
         editingClip = false
         selectedClipIDs = ids
@@ -63,6 +67,7 @@ final class PaletteController: ObservableObject {
     /// Scroll results back to the top on every presentation.
     @Published private(set) var fieldToken = 0
 
+    private var pendingCommit: Task<Void, Never>?
     private var pasteTask: Task<Void, Never>?
     private var panel: PalettePanel?
     private var keyMonitor: Any?
@@ -82,13 +87,14 @@ final class PaletteController: ObservableObject {
         lastHoverLocation = NSEvent.mouseLocation
         pasteTask?.cancel()
         closePreview()
+        ClipboardStore.shared.search("")
         self.mode = mode
         let panel = ensurePanel()
         panel.searchField?.abortEditing()
         panel.searchField?.stringValue = ""
         query = ""
         selectedIndex = 0
-        if mode == .clipboard { updateVisibleClips(ClipboardStore.shared.ranked(matching: query).map(\.id)) }
+        if mode == .clipboard { updateVisibleClips(ClipboardStore.shared.visibleRows.map(\.id)) }
         fieldToken &+= 1
         position(panel)
         isPresented = true
@@ -115,6 +121,7 @@ final class PaletteController: ObservableObject {
     }
 
     func hide() {
+        pendingCommit?.cancel()
         closePreview()
         isPresented = false
         query = ""
@@ -135,7 +142,7 @@ final class PaletteController: ObservableObject {
         guard count > 0 else { return }
         clearSelection()
         selectedIndex = min(max(0, selectedIndex + delta), count - 1)
-        if previewID != nil { previewID = ClipboardStore.shared.ranked(matching: query)[selectedIndex].id }
+        if previewID != nil { previewID = ClipboardStore.shared.visibleRows[selectedIndex].id }
         scrollRequests.send(selectedIndex)
     }
 
@@ -149,18 +156,32 @@ final class PaletteController: ObservableObject {
             hide()
             AppIndex.shared.launch(app)
         case .clipboard:
+            let store = ClipboardStore.shared
+            if store.searchTask != nil {
+                pendingCommit?.cancel()
+                pendingCommit = Task {
+                    while let pending = store.searchTask, !Task.isCancelled { await pending.value }
+                    guard !Task.isCancelled, isPresented, mode == .clipboard else { return }
+                    updateVisibleClips(store.visibleRows.map(\.id))
+                    commitSelection()
+                }
+                return
+            }
             if !selectedClipIDs.isEmpty {
                 pasteInOrder(orderedSelection)
             } else if let item = selectedClipboardItem() {
-                paste { ClipboardStore.shared.placeOnPasteboard(item) }
+                paste { await ClipboardStore.shared.placeOnPasteboard(item) }
             }
         }
     }
 
     func clickClipboardRow(_ item: ClipboardItem, index: Int, modifiers: NSEvent.ModifierFlags) {
+        pendingCommit?.cancel()
+        pasteTask?.cancel()
+        guard ClipboardStore.shared.items.contains(where: { $0.id == item.id && $0.contentHash == item.contentHash }) else { return }
         selectedIndex = index
         editingClip = false
-        let ids = ClipboardStore.shared.ranked(matching: query).map(\.id)
+        let ids = ClipboardStore.shared.visibleRows.map(\.id)
         if modifiers.contains(.shift) {
             // ⇧ and ⌘⇧ both select the contiguous run from the anchor; ⌘⇧ keeps what was already picked.
             let anchor = selectionAnchorID ?? previewID ?? item.id
@@ -184,7 +205,7 @@ final class PaletteController: ObservableObject {
             return
         }
         previewID = item.id
-        ClipboardStore.shared.placeOnPasteboard(item)
+        pasteTask = Task { _ = await ClipboardStore.shared.placeOnPasteboard(item) }
     }
 
     /// Esc leaves editing or multi-select first; otherwise it closes the panel (an open preview closes with it).
@@ -206,7 +227,7 @@ final class PaletteController: ObservableObject {
         ClipboardStore.shared.delete(selectedClipIDs.isEmpty ? [item.id] : Set(selectedClipIDs))
         closePreview()
         selectedIndex = min(selectedIndex, max(0, currentCount() - 1))
-        updateVisibleClips(ClipboardStore.shared.ranked(matching: query).map(\.id))
+        updateVisibleClips(ClipboardStore.shared.visibleRows.map(\.id))
     }
 
     func updateVisibleClips(_ ids: [UUID]) {
@@ -223,23 +244,25 @@ final class PaletteController: ObservableObject {
     }
 
     private func selectedClipboardItem() -> ClipboardItem? {
-        if let previewID { return ClipboardStore.shared.items.first { $0.id == previewID } }
-        let rows = ClipboardStore.shared.ranked(matching: query)
+        if let previewID, let row = ClipboardStore.shared.visibleRows.first(where: { $0.id == previewID }) { return row.item }
+        let rows = ClipboardStore.shared.visibleRows
         guard !rows.isEmpty else { return nil }
         return rows[min(selectedIndex, rows.count - 1)].item
     }
 
     /// Pastes into the previous app with a single ⌘V. Without Accessibility access the content
     /// simply stays on the clipboard, silently.
-    private func paste(write: @escaping @MainActor () -> Bool) {
+    private func paste(write: @escaping @MainActor () async -> Bool) {
+        pasteTask?.cancel()
         let target = FrontmostTracker.shared.targetApp()
         hide()
         if let target {
             NSApp.yieldActivation(to: target)
             _ = target.activate(from: .current, options: [])
         }
+        AccessibilityPermission.shared.refresh()
         guard AccessibilityPermission.shared.isTrusted, let pid = target?.processIdentifier else {
-            _ = write()
+            pasteTask = Task { if !Task.isCancelled { _ = await write() } }
             return
         }
         let startingCount = NSPasteboard.general.changeCount
@@ -247,7 +270,9 @@ final class PaletteController: ObservableObject {
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, NSPasteboard.general.changeCount == startingCount,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-            if write() { _ = PasteService.simulateCommandV(pid: pid) }
+            guard await write(), !Task.isCancelled,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            _ = PasteService.simulateCommandV(pid: pid)
         }
     }
 
@@ -257,6 +282,7 @@ final class PaletteController: ObservableObject {
             paste { ClipboardStore.shared.placeTextOnPasteboard(text) }
             return
         }
+        pasteTask?.cancel()
         let target = FrontmostTracker.shared.targetApp()
         hide()
         if let target {
@@ -265,10 +291,11 @@ final class PaletteController: ObservableObject {
         }
         let store = ClipboardStore.shared
         store.beginPasteBatch()
+        AccessibilityPermission.shared.refresh()
         guard AccessibilityPermission.shared.isTrusted, let pid = target?.processIdentifier else {
             // Manual paste keeps the last run (including all its consecutive image files).
             if let last = ClipboardItem.pasteSteps(selection, groupAdjacentImages: true).last {
-                store.placeStepOnPasteboard(last)
+                pasteTask = Task { _ = await store.placeStepOnPasteboard(last) }
             }
             return
         }
@@ -281,7 +308,9 @@ final class PaletteController: ObservableObject {
             for step in steps {
                 guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                 var read = false
-                guard store.placeStepOnPasteboard(step, onRead: { read = true }) else {
+                guard await store.placeStepOnPasteboard(step, canPublish: {
+                    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                }, onRead: { read = true }) else {
                     return
                 }
                 let count = board.changeCount
@@ -309,7 +338,7 @@ final class PaletteController: ObservableObject {
         case .launcher:
             return AppIndex.shared.ranked(matching: query).count
         case .clipboard:
-            return ClipboardStore.shared.ranked(matching: query).count
+            return ClipboardStore.shared.visibleRows.count
         }
     }
 

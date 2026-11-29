@@ -26,19 +26,22 @@ struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     /// Selection order is kept: consecutive text runs join with newlines, each image is its own step.
     static func pasteSegments(_ selection: [ClipboardItem]) -> [PasteSegment] {
         var segments: [PasteSegment] = []
+        var textRun: [String] = []
+        func finishTextRun() {
+            guard !textRun.isEmpty else { return }
+            segments.append(.text(textRun.joined(separator: "\n")))
+            textRun.removeAll(keepingCapacity: true)
+        }
         for item in selection {
             switch item.kind {
             case .text:
-                guard let text = item.text else { continue }
-                if case .text(let previous)? = segments.last {
-                    segments[segments.count - 1] = .text(previous + "\n" + text)
-                } else {
-                    segments.append(.text(text))
-                }
+                if let text = item.text { textRun.append(text) }
             case .image:
+                finishTextRun()
                 segments.append(.image(item))
             }
         }
+        finishTextRun()
         return segments
     }
 
@@ -50,18 +53,21 @@ struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
 
     static func pasteSteps(_ selection: [ClipboardItem], groupAdjacentImages: Bool = false) -> [PasteStep] {
         var steps: [PasteStep] = []
+        var imageRun: [ClipboardItem] = []
         for segment in pasteSegments(selection) {
             switch segment {
             case .text(let text):
+                if !imageRun.isEmpty {
+                    steps.append(.images(imageRun))
+                    imageRun.removeAll()
+                }
                 steps.append(.text(text))
             case .image(let item):
-                if groupAdjacentImages, case .images(let run)? = steps.last {
-                    steps[steps.count - 1] = .images(run + [item])
-                } else {
-                    steps.append(.images([item]))
-                }
+                if groupAdjacentImages { imageRun.append(item) }
+                else { steps.append(.images([item])) }
             }
         }
+        if !imageRun.isEmpty { steps.append(.images(imageRun)) }
         return steps
     }
 
@@ -173,9 +179,12 @@ enum ClipboardHistory {
     ) -> HistoryUpdate {
         var next = items
         var removed: [ClipboardItem] = []
-        while next.count > limit || totalBytes(next) > diskBudget {
+        var bytes = totalBytes(next)
+        while next.count > limit || bytes > diskBudget {
             guard let index = next.lastIndex(where: { $0.pinnedAt == nil }) else { break }
-            removed.append(next.remove(at: index))
+            let item = next.remove(at: index)
+            bytes -= max(0, item.byteCount)
+            removed.append(item)
         }
         return HistoryUpdate(items: next, removed: removed)
     }

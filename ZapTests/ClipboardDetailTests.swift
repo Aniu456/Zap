@@ -15,7 +15,7 @@ final class ClipboardDetailTests: XCTestCase {
         }
     }
 
-    func testOrderedPasteAndClipboardFeedback() throws {
+    func testOrderedPasteAndClipboardFeedback() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -26,12 +26,14 @@ final class ClipboardDetailTests: XCTestCase {
         let order = [store.items[1], store.items[2], store.items[0]]
         let joined = try XCTUnwrap(ClipboardItem.joinedText(order))
         XCTAssertEqual(joined, "second\nfirst\nthird")
-        XCTAssertTrue(store.placeOnPasteboard(order[0]))
+        let placedFirst = await store.placeOnPasteboard(order[0])
+        XCTAssertTrue(placedFirst)
         XCTAssertEqual(store.pasteboardItemID, order[0].id)
         XCTAssertTrue(store.placeTextOnPasteboard(joined))
         XCTAssertNil(store.pasteboardItemID)
         XCTAssertEqual(board.string(forType: .string), joined)
-        XCTAssertTrue(store.placeOnPasteboard(order[1]))
+        let placedSecond = await store.placeOnPasteboard(order[1])
+        XCTAssertTrue(placedSecond)
         board.clearContents()
         board.setString("external copy", forType: .string)
         XCTAssertTrue(store.edit(order[1], text: "updated"))
@@ -114,7 +116,7 @@ final class ClipboardDetailTests: XCTestCase {
         XCTAssertEqual(last, texts[2].text)
     }
 
-    func testMixedSelectionPastesAsTextAndImageSteps() throws {
+    func testMixedSelectionPastesAsTextAndImageSteps() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir.appendingPathComponent("images"), withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -125,7 +127,7 @@ final class ClipboardDetailTests: XCTestCase {
             let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: size, pixelsHigh: size,
                 bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
-            store.recordImageData(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])), caption: nil)
+            await store.ingestPNG(try XCTUnwrap(bitmap.representation(using: .png, properties: [:])), caption: nil)
         }
         store.recordText("after")
         store.recordText("before")
@@ -138,7 +140,8 @@ final class ClipboardDetailTests: XCTestCase {
         // Model an input that only imports the first attachment for each ⌘V.
         var received: [Data] = []
         for step in steps {
-            XCTAssertTrue(store.placeStepOnPasteboard(step))
+            let wrote = await store.placeStepOnPasteboard(step)
+            XCTAssertTrue(wrote)
             let entries = try XCTUnwrap(board.pasteboardItems)
             XCTAssertEqual(entries.count, 1)
             if let image = entries.first?.data(forType: .png) { received.append(image) }
@@ -148,7 +151,8 @@ final class ClipboardDetailTests: XCTestCase {
         let manual = ClipboardItem.pasteSteps([before, images[0], images[1], after], groupAdjacentImages: true)
         XCTAssertEqual(manual, [.text("before"), .images(images), .text("after")])
         var reads = 0
-        XCTAssertTrue(store.placeStepOnPasteboard(manual[1]) { reads += 1 })
+        let wrote = await store.placeStepOnPasteboard(manual[1], onRead: { reads += 1 })
+        XCTAssertTrue(wrote)
         let pasted = try XCTUnwrap(board.pasteboardItems)
         XCTAssertEqual(pasted.count, 2)
         for item in pasted {
@@ -163,14 +167,15 @@ final class ClipboardDetailTests: XCTestCase {
         }
         let read = expectation(description: "read reported once")
         DispatchQueue.main.async { read.fulfill() }
-        wait(for: [read], timeout: 1)
+        await fulfillment(of: [read], timeout: 1)
         XCTAssertEqual(reads, 1)
 
         // Image steps in one batch never reuse a file name.
         store.beginPasteBatch()
         var names: [String] = []
         for step in [ClipboardItem.PasteStep.images([images[0]]), .images([images[1]])] {
-            XCTAssertTrue(store.placeStepOnPasteboard(step))
+            let wrote = await store.placeStepOnPasteboard(step)
+            XCTAssertTrue(wrote)
             for item in board.pasteboardItems ?? [] {
                 names += [item.string(forType: .fileURL).flatMap(URL.init(string:))?.lastPathComponent].compactMap { $0 }
             }
@@ -179,7 +184,8 @@ final class ClipboardDetailTests: XCTestCase {
 
         // Once a single item replaces the batch on the clipboard, its files are gone.
         XCTAssertTrue(FileManager.default.fileExists(atPath: ClipboardStore.pasteRoot.path))
-        XCTAssertTrue(store.placeOnPasteboard(before))
+        let replaced = await store.placeOnPasteboard(before)
+        XCTAssertTrue(replaced)
         XCTAssertFalse(FileManager.default.fileExists(atPath: ClipboardStore.pasteRoot.path))
     }
 }

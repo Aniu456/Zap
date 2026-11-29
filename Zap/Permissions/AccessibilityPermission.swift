@@ -7,7 +7,6 @@ final class AccessibilityPermission: ObservableObject {
 
     @Published private(set) var isTrusted: Bool
 
-    private var timer: Timer?
     private var observers: [NSObjectProtocol] = []
 
     private init() {
@@ -16,17 +15,7 @@ final class AccessibilityPermission: ObservableObject {
 
     func start() {
         refresh()
-        guard timer == nil else { return }
-
-        let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
-            Task { @MainActor in
-                AccessibilityPermission.shared.refresh()
-            }
-        }
-        timer.tolerance = 0.25
-        RunLoop.main.add(timer, forMode: .common)
-        self.timer = timer
-        observeExternalChanges()
+        if observers.isEmpty { observeExternalChanges() }
     }
 
     func refresh() {
@@ -65,7 +54,7 @@ final class AccessibilityPermission: ObservableObject {
     }
 
     private func observeExternalChanges() {
-        let refreshNow: (Notification) -> Void = { _ in
+        let refreshNow: @Sendable (Notification) -> Void = { _ in
             Task { @MainActor in
                 AccessibilityPermission.shared.refresh()
             }

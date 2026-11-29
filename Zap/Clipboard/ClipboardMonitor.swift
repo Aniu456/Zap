@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 
 @MainActor
 final class ClipboardMonitor {
@@ -40,30 +41,58 @@ final class ClipboardMonitor {
         let source = pasteboard.string(forType: .init("org.nspasteboard.source"))
             ?? NSWorkspace.shared.frontmostApplication?.bundleIdentifier
         let string = pasteboard.string(forType: .string)
-        if let image = pngData(from: pasteboard) {
-            let longText = (string?.count ?? 0) > 300
-            let smallImage = image.count < 32_000
-            if longText && smallImage {
-                if let string { ClipboardStore.shared.recordText(string, source: source) }
-                return
+        let count = pasteboard.changeCount
+        let png = pasteboard.data(forType: .png).flatMap { ClipboardPolicy.acceptsImageByteCount($0.count) ? $0 : nil }
+        let jpeg = png == nil ? pasteboard.data(forType: .init("public.jpeg")) : nil
+        let tiff = png == nil ? pasteboard.data(forType: .tiff) : nil
+        let urls = string.map(ClipboardPolicy.acceptsText) != true && png == nil
+            ? pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL] : nil
+        let store = ClipboardStore.shared
+        store.enqueueInput {
+            var image = png
+            if image == nil, jpeg != nil || tiff != nil {
+                image = await Task.detached(priority: .utility) {
+                    for case let bytes? in [jpeg, tiff] {
+                        guard let data = Self.convertToPNG(bytes),
+                              ClipboardPolicy.acceptsImageByteCount(data.count) else { continue }
+                        return data
+                    }
+                    return nil as Data?
+                }.value
             }
-            let caption: String?
-            if let string, !string.isEmpty, string.count <= 300 {
-                caption = string
-            } else {
-                caption = nil
+            if let image, !((string?.count ?? 0) > 300 && image.count < 32_000) {
+                let caption = string.flatMap { !$0.isEmpty && $0.count <= 300 ? $0 : nil }
+                await store.ingestPNG(image, caption: caption, source: source, changeCount: count)
+            } else if let string, ClipboardPolicy.acceptsText(string) {
+                store.recordText(string, source: source, changeCount: count)
+            } else if let urls, !urls.isEmpty {
+                let text = urls.map { $0.isFileURL ? $0.path : $0.absoluteString }.joined(separator: "\n")
+                store.recordText(text, source: source, changeCount: count)
             }
-            ClipboardStore.shared.recordImageData(image, caption: caption, source: source)
-            return
         }
-        if let string, ClipboardPolicy.acceptsText(string) {
-            ClipboardStore.shared.recordText(string, source: source)
-            return
+    }
+
+    nonisolated static func convertToPNG(_ bytes: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(bytes as CFData, nil),
+              let metadata = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = metadata[kCGImagePropertyPixelWidth] as? Int,
+              let height = metadata[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let image: CGImage?
+        if (metadata[kCGImagePropertyOrientation] as? Int ?? 1) == 1 {
+            image = CGImageSourceCreateImageAtIndex(source, 0, nil)
+        } else {
+            image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(width, height)
+            ] as CFDictionary)
         }
-        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: nil) as? [URL], !urls.isEmpty {
-            let text = urls.map { $0.isFileURL ? $0.path : $0.absoluteString }.joined(separator: "\n")
-            ClipboardStore.shared.recordText(text, source: source)
-        }
+        return image.flatMap(CaptureRenderer.pngData)
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
     }
 
     private func shouldSkip(_ pasteboard: NSPasteboard) -> Bool {
@@ -74,29 +103,4 @@ final class ClipboardMonitor {
         return pasteboard.types?.contains(where: { blocked.contains($0) }) ?? false
     }
 
-    private func pngData(from pasteboard: NSPasteboard) -> Data? {
-        if let png = pasteboard.data(forType: .png), ClipboardPolicy.acceptsImageByteCount(png.count) {
-            return png
-        }
-        let jpeg = NSPasteboard.PasteboardType("public.jpeg")
-        if let data = pasteboard.data(forType: jpeg),
-           let image = NSImage(data: data),
-           let png = Self.pngData(from: image),
-           ClipboardPolicy.acceptsImageByteCount(png.count) {
-            return png
-        }
-        if let tiff = pasteboard.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff),
-           let png = rep.representation(using: .png, properties: [:]),
-           ClipboardPolicy.acceptsImageByteCount(png.count) {
-            return png
-        }
-        return nil
-    }
-
-    private static func pngData(from image: NSImage) -> Data? {
-        guard let tiff = image.tiffRepresentation,
-              let rep = NSBitmapImageRep(data: tiff) else { return nil }
-        return rep.representation(using: .png, properties: [:])
-    }
 }

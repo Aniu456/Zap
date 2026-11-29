@@ -28,6 +28,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private let onFinish: (Outcome?) -> Void
     private let chooseSaveURL: (String) -> URL?
     private var isSaving = false
+    private(set) var exportTask: Task<Void, Never>?
     private var windowGroup: CaptureWindowGroup?
     private weak var pinCanvas: CaptureOverlayView?
     private var windows: [CGDirectDisplayID: NSWindow] {
@@ -43,6 +44,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private var dragStart: CGPoint?
     private var selection: CGRect?
     private var crop: CGImage?
+    private var previewMosaics: [CaptureMark] = []
     private var preview: CGImage?
     private var marks: [CaptureMark] = []
     private var undoStack: [[CaptureMark]] = []
@@ -122,7 +124,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func mouseDown(displayID: CGDirectDisplayID, point: CGPoint) {
-        guard !finished, textField == nil else { return }
+        guard !finished, exportTask == nil, textField == nil else { return }
         switch phase {
         case .selecting:
             activeDisplay = displayID
@@ -158,7 +160,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func mouseDragged(displayID: CGDirectDisplayID, point: CGPoint) {
-        guard !finished, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
+        guard !finished, exportTask == nil, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
         switch phase {
         case .selecting:
             guard let activeDisplay else { return }
@@ -184,7 +186,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func mouseUp(displayID: CGDirectDisplayID, point: CGPoint) {
-        guard !finished, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
+        guard !finished, exportTask == nil, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
         let start = dragStart
         self.dragStart = nil
         switch phase {
@@ -248,6 +250,10 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
 
     func keyDown(_ event: NSEvent) {
         if finished || textField != nil { return }
+        if exportTask != nil {
+            if event.keyCode == UInt16(kVK_Escape) { cancel(reason: "escape") }
+            return
+        }
         if loupe.copyColor(event) {
             finish(.colorCopied)
             return
@@ -319,6 +325,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     var canRedo: Bool { !redoStack.isEmpty }
 
     func setTool(_ tool: CaptureTool) {
+        guard !finished, exportTask == nil else { return }
         commitText()
         self.tool = tool
         toolbar?.setTool(tool)
@@ -326,6 +333,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func undo() {
+        guard !finished, exportTask == nil else { return }
         guard let previous = undoStack.popLast() else {
             NSSound.beep()
             return
@@ -338,6 +346,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func redo() {
+        guard !finished, exportTask == nil else { return }
         guard let next = redoStack.popLast() else {
             NSSound.beep()
             return
@@ -381,6 +390,10 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         // the selection, so finishing the drag does not swap in a new bitmap.
         preview = nil
         installToolbar()
+        for view in views.values {
+            view.needsDisplay = true
+            view.window?.invalidateCursorRects(for: view)
+        }
         redraw()
         makeOverlayFirstResponder()
     }
@@ -484,15 +497,31 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func commit(pin: Bool) {
+        guard !finished, exportTask == nil else { return }
         commitText()
         guard let rendered = exportRender(), let crop else { return }
         if pin {
             finish(.pinned(pinSnapshot(rendered.image, size: rendered.screenFrame.size, base: crop), rendered.screenFrame))
-        } else if let data = pngData(rendered.image) {
-            if pinCanvas != nil {
-                exportedPin = pinSnapshot(rendered.image, size: rendered.screenFrame.size, base: crop)
+        } else {
+            export(rendered, base: crop, to: nil)
+        }
+    }
+
+    private func export(_ rendered: (image: CGImage, screenFrame: NSRect), base: CGImage, to url: URL?) {
+        exportTask = PendingFileOperations.shared.start { [self] in
+            defer { exportTask = nil }
+            do {
+                let data = try await CaptureRenderer.exportPNG(rendered.image, to: url)
+                guard !finished, !Task.isCancelled else { return }
+                if pinCanvas != nil {
+                    exportedPin = pinSnapshot(rendered.image, size: rendered.screenFrame.size, base: base)
+                }
+                finish(url == nil ? .copied(data) : .saved)
+            } catch is CancellationError {
+                return
+            } catch {
+                logger.error("Exporting capture failed: \(String(describing: error), privacy: .public)")
             }
-            finish(.copied(data))
         }
     }
 
@@ -501,8 +530,9 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func saveToFile() {
+        guard !finished, exportTask == nil else { return }
         commitText()
-        guard !finished, !isSaving, let rendered = exportRender() else { return }
+        guard !isSaving, let crop else { return }
         isSaving = true
         defer { isSaving = false }
         let previousLevels = windows.mapValues(\.level)
@@ -513,20 +543,11 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         for (displayID, window) in windows {
             window.level = previousLevels[displayID] ?? .screenSaver
         }
-        guard !finished, let url else { return }
-        do {
-            guard let data = pngData(rendered.image) else { return }
-            try data.write(to: url, options: .atomic)
-            if pinCanvas != nil, let crop {
-                exportedPin = pinSnapshot(rendered.image, size: rendered.screenFrame.size, base: crop)
-            }
-            finish(.saved)
-        } catch {
-            logger.error("Saving capture failed: \(String(describing: error), privacy: .public)")
-        }
+        guard !finished, let url, let rendered = exportRender() else { return }
+        export(rendered, base: crop, to: url)
     }
 
-    private static func presentSavePanel(fileName: String) -> URL? {
+    static func presentSavePanel(fileName: String) -> URL? {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
@@ -551,13 +572,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         return (rendered, screenFrame)
     }
 
-    private func pngData(_ image: CGImage) -> Data? {
-        let data = CaptureRenderer.pngData(from: image)
-        if data == nil { logger.error("Capture PNG encoding failed") }
-        return data
-    }
-
-    private static func defaultFileName() -> String {
+    static func defaultFileName() -> String {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "zh-Hans-SG")
         formatter.dateFormat = "yyyy-MM-dd HH.mm.ss"
@@ -573,6 +588,8 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
             if case .mosaic = mark { return true }
             return false
         }
+        guard mosaics != previewMosaics else { return }
+        previewMosaics = mosaics
         guard !mosaics.isEmpty else {
             preview = nil
             return
@@ -607,6 +624,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         let pixel = CaptureGeometry.cropPixel(fromViewPoint: viewPoint, selection: selection, imageSize: imageSize)
         if case .stroke(var points, let width, let alpha) = draft {
             if let last = points.last, hypot(last.x - pixel.x, last.y - pixel.y) < 0.8 { return }
+            draft = nil  // Release the previous array owner before extending the stroke.
             points.append(pixel)
             draft = .stroke(points: points, width: width, alpha: alpha)
             return
@@ -721,13 +739,9 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
 
     private func redraw() {
         keepToolbarOnScreen()
-        toolbar?.setTool(tool)
         toolbar?.setUndoEnabled(!undoStack.isEmpty)
         toolbar?.setRedoEnabled(!redoStack.isEmpty)
-        for view in views.values {
-            view.needsDisplay = true
-            view.window?.invalidateCursorRects(for: view)
-        }
+        if let activeDisplay { views[activeDisplay]?.needsDisplay = true }
     }
 
     /// A dragged toolbar stays where the user put it. Only an origin that would
@@ -752,6 +766,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private func finish(_ outcome: Outcome?) {
         guard !finished else { return }
         finished = true
+        exportTask?.cancel()
         let result: String
         switch outcome {
         case .copied: result = "copied"

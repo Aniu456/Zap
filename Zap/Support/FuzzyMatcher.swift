@@ -9,20 +9,53 @@ struct FuzzyMatch: Equatable {
 /// ("Xocode") still finds the intended name. Case and extra spaces are ignored.
 enum FuzzyMatcher {
     static func match(query: String, candidate: String) -> FuzzyMatch? {
-        let queryChars = fold(query, dropWhitespace: true)
+        match(query: PreparedQuery(query), candidate: candidate)
+    }
+
+    struct PreparedQuery {
+        fileprivate let characters: [Character]
+
+        init(_ text: String) {
+            characters = FuzzyMatcher.fold(text, dropWhitespace: true)
+        }
+    }
+
+    /// An insertion, substitution or deletion can account for at most one
+    /// missing query character. Transpositions cannot introduce a character.
+    struct Alphabet {
+        private let letters: Set<Character>
+
+        init(_ text: String) {
+            letters = Set(Set(text).map { FuzzyMatcher.foldCharacter($0) })
+        }
+
+        func mayMatch(_ query: PreparedQuery) -> Bool {
+            let budget = FuzzyMatcher.allowedEdits(query.characters.count)
+            var missing = 0
+            for letter in query.characters where !letters.contains(letter) {
+                missing += 1
+                if missing > budget { return false }
+            }
+            return true
+        }
+    }
+
+    static func match(query: PreparedQuery, candidate: String, characterCount: Int? = nil) -> FuzzyMatch? {
+        let queryChars = query.characters
         if queryChars.isEmpty {
             return FuzzyMatch(score: 0, indices: [])
         }
 
-        let original = Array(candidate)
-        let folded = original.map { foldCharacter($0) }
-        if let subsequence = subsequenceMatch(query: queryChars, original: original, folded: folded) {
-            return subsequence
+        let count = characterCount ?? candidate.count
+        guard queryChars.count <= count + allowedEdits(queryChars.count) else { return nil }
+        if let match = subsequenceMatch(query: queryChars, candidate: candidate, count: count) {
+            return match
         }
-        return typoMatch(query: queryChars, candidate: folded)
+        guard allowedEdits(queryChars.count) > 0 else { return nil }
+        return typoMatch(query: queryChars, candidate: candidate.map(foldCharacter))
     }
 
-    private static func subsequenceMatch(query: [Character], original: [Character], folded: [Character]) -> FuzzyMatch? {
+    private static func subsequenceMatch(query: [Character], candidate: String, count: Int) -> FuzzyMatch? {
         var queryIndex = 0
         var indices: [Int] = []
         indices.reserveCapacity(query.count)
@@ -30,14 +63,16 @@ enum FuzzyMatcher {
         var run = 0
         var last = -2
 
-        for index in folded.indices {
+        var previous: Character?
+        for (index, character) in candidate.enumerated() {
             if queryIndex == query.count { break }
-            guard folded[index] == query[queryIndex] else { continue }
+            defer { previous = character }
+            guard foldCharacter(character) == query[queryIndex] else { continue }
 
             var gain = 2
             if index == 0 {
                 gain += 18
-            } else if isBoundary(original, index) {
+            } else if let previous, isBoundary(after: previous, next: character) {
                 gain += 12
             }
             if last == index - 1 {
@@ -56,12 +91,12 @@ enum FuzzyMatcher {
         }
 
         guard queryIndex == query.count else { return nil }
-        if indices.count == folded.count {
+        if indices.count == count {
             score += 48
         } else if let first = indices.first, let end = indices.last, end - first + 1 == indices.count {
             score += 16
         }
-        score += max(0, 28 - folded.count)
+        score += max(0, 28 - count)
         return FuzzyMatch(score: score, indices: indices)
     }
 
@@ -71,7 +106,7 @@ enum FuzzyMatcher {
         let limit = allowedEdits(query.count)
         guard limit > 0 else { return nil }
         let compact = candidate.filter { !$0.isWhitespace }
-        guard !compact.isEmpty else { return nil }
+        guard !compact.isEmpty, query.count <= compact.count + limit else { return nil }
         let distance = bestDistance(query: query, candidate: compact, limit: limit)
         guard distance <= limit else { return nil }
         var score = 70 - distance * 22
@@ -105,6 +140,7 @@ enum FuzzyMatcher {
         var beforePrevious = previous
         var best = limit + 1
         for column in candidate.indices {
+            if column.isMultiple(of: 64), Task.isCancelled { return limit + 1 }
             current[0] = 0
             for row in 1...query.count {
                 let cost = candidate[column] == query[row - 1] ? 0 : 1
@@ -138,6 +174,7 @@ enum FuzzyMatcher {
         var current = Array(repeating: 0, count: m + 1)
         var beforePrevious = Array(repeating: 0, count: m + 1)
         for i in 1...n {
+            if i.isMultiple(of: 64), Task.isCancelled { return Int.max }
             current[0] = i
             let aIndex = i - 1
             for j in 1...m {
@@ -165,16 +202,17 @@ enum FuzzyMatcher {
     }
 
     private static func foldCharacter(_ character: Character) -> Character {
+        if let byte = character.asciiValue {
+            return (65...90).contains(byte) ? Character(UnicodeScalar(byte + 32)) : character
+        }
         let lowered = String(character).lowercased()
         return lowered.first ?? character
     }
 
-    private static func isBoundary(_ characters: [Character], _ index: Int) -> Bool {
-        guard index > 0 else { return true }
-        let previous = characters[index - 1]
+    private static func isBoundary(after previous: Character, next: Character) -> Bool {
         if previous.isWhitespace || previous == "-" || previous == "_" || previous == "." || previous == "/" || previous == "(" {
             return true
         }
-        return previous.isLowercase && characters[index].isUppercase
+        return previous.isLowercase && next.isUppercase
     }
 }

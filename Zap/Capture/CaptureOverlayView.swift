@@ -68,30 +68,28 @@ final class CaptureOverlayView: NSView {
         }
         drawImage(state.background, in: bounds)
         NSColor.black.withAlphaComponent(0.45).setFill()
-        bounds.fill(using: .sourceOver)
+        let dimming = NSBezierPath(rect: bounds)
+        if let selection = state.selection, selection.width > 1, selection.height > 1 {
+            dimming.appendRect(selection)
+        }
+        dimming.windingRule = .evenOdd
+        dimming.fill()
 
         if let selection = state.selection, selection.width > 1, selection.height > 1 {
-            // Same pixels as the drag: the frozen full-screen image, clipped.
-            // A separately cropped and re-rendered preview shifts, flips, or recolors this hole.
-            NSGraphicsContext.current?.saveGraphicsState()
-            NSBezierPath(rect: selection).addClip()
-            drawImage(state.background, in: bounds)
             if let preview = state.preview, let cropSize = state.cropSize {
-                let previous = NSGraphicsContext.current?.imageInterpolation
-                NSGraphicsContext.current?.imageInterpolation = .none
+                NSGraphicsContext.current?.saveGraphicsState()
+                NSBezierPath(rect: selection).addClip()
+                let mask = NSBezierPath()
                 for mark in state.marks {
                     guard case .mosaic(let rect) = mark else { continue }
-                    let viewRect = Self.viewRect(fromPixelRect: rect, selection: selection, imageSize: cropSize)
-                    NSGraphicsContext.current?.saveGraphicsState()
-                    NSBezierPath(rect: viewRect).addClip()
-                    drawImage(preview, in: selection)
-                    NSGraphicsContext.current?.restoreGraphicsState()
+                    mask.appendRect(Self.viewRect(fromPixelRect: rect, selection: selection, imageSize: cropSize))
                 }
-                if let previous {
-                    NSGraphicsContext.current?.imageInterpolation = previous
-                }
+                mask.windingRule = .nonZero
+                mask.addClip()
+                NSGraphicsContext.current?.imageInterpolation = .none
+                drawImage(preview, in: selection)
+                NSGraphicsContext.current?.restoreGraphicsState()
             }
-            NSGraphicsContext.current?.restoreGraphicsState()
 
             NSColor.white.setStroke()
             let border = NSBezierPath(rect: selection.insetBy(dx: 0.5, dy: 0.5))

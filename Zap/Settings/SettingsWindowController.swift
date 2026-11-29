@@ -2,10 +2,11 @@ import AppKit
 import SwiftUI
 
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
 
     private var window: NSWindow?
+    private var permissionTimer: Timer?
 
     func show() {
         PaletteController.shared.hide()
@@ -15,6 +16,22 @@ final class SettingsWindowController {
         window.makeKeyAndOrderFront(nil)
         AccessibilityPermission.shared.refresh()
         ScreenRecordingPermission.shared.refresh()
+        if permissionTimer == nil {
+            let timer = Timer(timeInterval: 1, repeats: true) { _ in
+                MainActor.assumeIsolated {
+                    AccessibilityPermission.shared.refresh()
+                    ScreenRecordingPermission.shared.refresh()
+                }
+            }
+            timer.tolerance = 0.25
+            RunLoop.main.add(timer, forMode: .common)
+            permissionTimer = timer
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
     }
 
     private func ensureWindow() -> NSWindow {
@@ -29,6 +46,7 @@ final class SettingsWindowController {
         window.setContentSize(NSSize(width: 580, height: 760))
         window.minSize = NSSize(width: 520, height: 560)
         window.isReleasedWhenClosed = false
+        window.delegate = self
         self.window = window
         return window
     }

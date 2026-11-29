@@ -17,7 +17,7 @@ struct PaletteView: View {
             searchRow
             Divider().overlay(colors.separator)
             resultList
-            if let warning = clipboard.limitWarning, palette.mode == .clipboard {
+            if palette.mode == .clipboard, let warning = clipboard.limitWarning {
                 pinnedLimitBanner(L10n.clipboardLimitWarning(warning))
             }
             if palette.mode == .clipboard && !access.isTrusted {
@@ -73,7 +73,7 @@ struct PaletteView: View {
 
     private var launcherList: some View {
         let rows = apps.ranked(matching: palette.query)
-        let duplicates = duplicateNames
+        let duplicates = apps.duplicateNames
         return Group {
             if rows.isEmpty {
                 emptyState(
@@ -103,9 +103,11 @@ struct PaletteView: View {
     }
 
     private var clipboardList: some View {
-        let rows = clipboard.ranked(matching: palette.query)
+        let rows = clipboard.visibleRows
         return Group {
-            if rows.isEmpty {
+            if rows.isEmpty && clipboard.searchTask != nil {
+                ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if rows.isEmpty {
                 emptyState(
                     title: clipboard.items.isEmpty ? L10n.clipboardEmpty : L10n.noClipMatch,
                     message: clipboard.items.isEmpty ? L10n.clipboardEmptyHint : nil
@@ -184,60 +186,61 @@ struct PaletteView: View {
     }
 
     private func clipboardRow(index: Int, item: ClipboardItem, indices: [Int], selected: Bool) -> some View {
-        let source = item.sourceBundleID.flatMap(clipboard.sourceApp)
         let title = item.displayText
-        return HStack(spacing: 8) {
-            Button {
-                palette.clickClipboardRow(item, index: index, modifiers: NSEvent.modifierFlags)
-            } label: {
-                HStack(spacing: 10) {
-                    if selected && !palette.selectedClipIDs.isEmpty {
-                        Image(systemName: "checkmark.circle.fill")
-                            .foregroundStyle(colors.accent)
-                            .accessibilityHidden(true)
-                    }
-                    clipIcon(item)
-                        .overlay(alignment: .bottomTrailing) {
-                            if let source {
-                                Image(nsImage: source.icon)
-                                    .resizable().frame(width: 15, height: 15)
-                                    .background(colors.background, in: RoundedRectangle(cornerRadius: 3))
-                                    .help(source.name)
-                            }
+        return ClipboardSource(bundleID: item.sourceBundleID) { source in
+            HStack(spacing: 8) {
+                Button {
+                    palette.clickClipboardRow(item, index: index, modifiers: NSEvent.modifierFlags)
+                } label: {
+                    HStack(spacing: 10) {
+                        if selected && !palette.selectedClipIDs.isEmpty {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(colors.accent)
+                                .accessibilityHidden(true)
                         }
-                    VStack(alignment: .leading, spacing: 2) {
-                        highlighted(title, indices: indices.filter { $0 < title.count })
+                        clipIcon(item)
+                            .overlay(alignment: .bottomTrailing) {
+                                if let source {
+                                    Image(nsImage: source.icon)
+                                        .resizable().frame(width: 15, height: 15)
+                                        .background(colors.background, in: RoundedRectangle(cornerRadius: 3))
+                                        .help(source.name)
+                                }
+                            }
+                        VStack(alignment: .leading, spacing: 2) {
+                            highlighted(title, indices: indices)
+                                .lineLimit(1)
+                                .foregroundStyle(colors.primary)
+                            HStack(spacing: 6) {
+                                if let name = source?.name ?? item.sourceBundleID { Text(verbatim: name) }
+                                Text(RelativeTime.string(from: item.createdAt))
+                                if ClipboardPolicy.showsStoredSize(of: item) {
+                                    Text(DiskUsageFormat.bytes(item.byteCount))
+                                }
+                            }
+                            .font(.caption)
+                            .foregroundStyle(colors.secondary)
                             .lineLimit(1)
-                            .foregroundStyle(colors.primary)
-                        HStack(spacing: 6) {
-                            if let name = source?.name ?? item.sourceBundleID { Text(verbatim: name) }
-                            Text(RelativeTime.string(from: item.createdAt))
-                            if ClipboardPolicy.showsStoredSize(of: item) {
-                                Text(DiskUsageFormat.bytes(item.byteCount))
-                            }
                         }
-                        .font(.caption)
-                        .foregroundStyle(colors.secondary)
-                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        if item.pinnedAt != nil {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(colors.accent)
+                        }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    if item.pinnedAt != nil {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(colors.accent)
-                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
+                .buttonStyle(.plain)
 
-        }
-        .padding(.horizontal, 8)
-        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-        .background(rowFill(selected: selected))
-        .onHover { inside in
-            if inside && palette.previewID == nil { palette.selectHoveredRow(index) }
+            }
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(rowFill(selected: selected))
+            .onHover { inside in
+                if inside && palette.previewID == nil { palette.selectHoveredRow(index) }
+            }
         }
     }
 
@@ -380,14 +383,6 @@ struct PaletteView: View {
         return Text(result)
     }
 
-    private var duplicateNames: Set<String> {
-        var counts: [String: Int] = [:]
-        for app in apps.apps {
-            counts[app.name, default: 0] += 1
-        }
-        return Set(counts.filter { $0.value > 1 }.keys)
-    }
-
     private func locationHint(_ app: LaunchableApp) -> String {
         if app.path.hasPrefix("/System/") { return L10n.systemLocation }
         let parent = URL(fileURLWithPath: app.path).deletingLastPathComponent().lastPathComponent
@@ -488,6 +483,21 @@ private struct PaletteSearchField: NSViewRepresentable {
         field.placeholderString = placeholder
         field.textColor = NSColor(color)
         if field.stringValue != text { field.stringValue = text }
+    }
+}
+
+private struct ClipboardSource<Content: View>: View {
+    let bundleID: String?
+    @ViewBuilder let content: ((name: String, icon: NSImage)?) -> Content
+    @State private var source: (name: String, icon: NSImage)?
+
+    var body: some View {
+        content(source).task(id: bundleID) {
+            source = nil
+            guard let bundleID else { return }
+            let loaded = await ClipboardStore.shared.sourceApp(bundleID)
+            if !Task.isCancelled { source = loaded }
+        }
     }
 }
 

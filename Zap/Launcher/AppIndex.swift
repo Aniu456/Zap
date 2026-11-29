@@ -34,12 +34,9 @@ struct RankedApp: Identifiable {
 final class AppIndex: ObservableObject {
     static let shared = AppIndex()
 
-    @Published private(set) var apps: [LaunchableApp] = [] {
-        didSet {
-            pinyinByPath = Dictionary(uniqueKeysWithValues: apps.map { ($0.path, $0.pinyinNames) })
-        }
-    }
-    private var pinyinByPath: [String: [String]] = [:]
+    @Published private(set) var apps: [LaunchableApp] = []
+    private(set) var duplicateNames = Set<String>()
+    private var aliasesByPath: [String: Set<String>] = [:]
     @Published private(set) var isScanning = false
 
     private let icons = NSCache<NSString, NSImage>()
@@ -53,13 +50,18 @@ final class AppIndex: ObservableObject {
     private init() { icons.countLimit = 128 }
 
     func start() {
-        if let directory = AppIndexStore.supportDirectory(),
-           let cached = AppIndexStore.load(from: directory), !cached.isEmpty {
-            cachedRanking = nil
-            apps = cached
-        }
         watchInstallLocations()
-        rescan()
+        scanInFlight = true
+        Task {
+            let cached = await Task.detached(priority: .userInitiated) {
+                AppIndexStore.supportDirectory().flatMap(AppIndexStore.load)
+            }.value
+            if let cached, !cached.isEmpty {
+                await installCatalog(cached)
+            }
+            scanInFlight = false
+            rescan()
+        }
     }
 
     /// Opening the launcher must not wait on a directory walk. A quiet rescan
@@ -103,14 +105,13 @@ final class AppIndex: ObservableObject {
         }
         var ranked: [RankedApp] = []
         ranked.reserveCapacity(apps.count)
+        let query = FuzzyMatcher.PreparedQuery(trimmed)
         for app in apps {
-            let nameMatch = FuzzyMatcher.match(query: trimmed, candidate: app.name)
-            let fileMatch = FuzzyMatcher.match(query: trimmed, candidate: app.fileName)
-            let bundleMatch = app.bundleName.flatMap { FuzzyMatcher.match(query: trimmed, candidate: $0) }
-            let pinyinScore = pinyinByPath[app.path]?.compactMap {
-                FuzzyMatcher.match(query: trimmed, candidate: $0)?.score
+            let nameMatch = FuzzyMatcher.match(query: query, candidate: app.name)
+            let aliasScore = aliasesByPath[app.path]?.compactMap {
+                FuzzyMatcher.match(query: query, candidate: $0)?.score
             }.max()
-            guard let best = [nameMatch?.score, fileMatch?.score, bundleMatch?.score, pinyinScore]
+            guard let best = [nameMatch?.score, aliasScore]
                 .compactMap({ $0 }).max() else {
                 continue
             }
@@ -152,36 +153,46 @@ final class AppIndex: ObservableObject {
         }
         Task {
             let found = await AppScanner.scan()
-            apply(found)
+            await apply(found)
         }
     }
 
-    private func apply(_ found: [LaunchableApp]) {
-        scanInFlight = false
+    private func apply(_ found: [LaunchableApp]) async {
+        defer { scanInFlight = false }
         if isScanning {
             isScanning = false
         }
         lastScan = Date()
         // A failed or empty walk must not replace a list the window is already showing.
         if found.isEmpty && !apps.isEmpty { return }
-        guard !sameCatalog(found, apps) else { return }
-        cachedRanking = nil
+        guard found != apps else { return }
         icons.removeAllObjects()
-        apps = found
-        if let directory = AppIndexStore.supportDirectory() {
-            AppIndexStore.save(found, to: directory)
-        }
+        await installCatalog(found)
+        await Task.detached(priority: .utility) {
+            if let directory = AppIndexStore.supportDirectory() {
+                AppIndexStore.save(found, to: directory)
+            }
+        }.value
     }
 
-    private func sameCatalog(_ lhs: [LaunchableApp], _ rhs: [LaunchableApp]) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        for (left, right) in zip(lhs, rhs) {
-            if left.path != right.path || left.name != right.name
-                || left.bundleName != right.bundleName || left.bundleIdentifier != right.bundleIdentifier {
-                return false
+    private func installCatalog(_ catalog: [LaunchableApp]) async {
+        let metadata = await Task.detached(priority: .userInitiated) {
+            var seen = Set<String>(), duplicates = Set<String>()
+            var aliases: [String: Set<String>] = [:]
+            for app in catalog {
+                if !seen.insert(app.name).inserted { duplicates.insert(app.name) }
+                var names = Set(app.pinyinNames)
+                names.insert(app.fileName)
+                if let bundle = app.bundleName { names.insert(bundle) }
+                names.remove(app.name)
+                aliases[app.path] = names
             }
-        }
-        return true
+            return (duplicates, aliases)
+        }.value
+        duplicateNames = metadata.0
+        aliasesByPath = metadata.1
+        cachedRanking = nil
+        apps = catalog
     }
 
     private func watchInstallLocations() {

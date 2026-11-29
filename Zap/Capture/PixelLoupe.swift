@@ -9,15 +9,18 @@ struct PixelSample {
     let blue: UInt8
     let alpha: UInt8
 
-    init?(image: CGImage, point: CGPoint, bounds: CGRect) {
+    static func makeContext() -> CGContext? {
+        guard let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        return CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                         space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+    }
+
+    init?(image: CGImage, point: CGPoint, bounds: CGRect, context: CGContext? = makeContext()) {
         guard bounds.contains(point), bounds.width > 0, bounds.height > 0 else { return nil }
         x = min(image.width - 1, Int((point.x - bounds.minX) * CGFloat(image.width) / bounds.width))
         y = min(image.height - 1, Int((bounds.maxY - point.y) * CGFloat(image.height) / bounds.height))
         guard let pixel = image.cropping(to: CGRect(x: x, y: y, width: 1, height: 1)),
-              let space = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
-                                      space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue),
-              let data = context.data else { return nil }
+              let context, let data = context.data else { return nil }
         context.setBlendMode(.copy)
         context.draw(pixel, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         let rgb = data.assumingMemoryBound(to: UInt8.self)
@@ -47,6 +50,8 @@ struct PixelSample {
 }
 
 final class PixelLoupe: NSView {
+    private lazy var samplingContext = PixelSample.makeContext()
+    private weak var sampledImage: CGImage?
     private var sample: PixelSample?
     private var preview: CGImage?
     private var previewRect = CGRect.zero
@@ -56,14 +61,21 @@ final class PixelLoupe: NSView {
     private var panel: NSPanel?
 
     func update(image: CGImage, in view: NSView, point: CGPoint) {
-        guard let window = view.window, let screen = window.screen,
-              let next = PixelSample(image: image, point: point, bounds: view.bounds) else { hide(); return }
-        sample = next
-        let area = CGRect(x: next.x - 13, y: next.y - 4, width: 27, height: 9)
-        let cropped = area.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
-        preview = image.cropping(to: cropped)
-        previewRect = CGRect(x: (cropped.minX - area.minX) * 9, y: 47 + (area.maxY - cropped.maxY) * 9,
-                             width: cropped.width * 9, height: cropped.height * 9)
+        let bounds = view.bounds
+        guard let window = view.window, let screen = window.screen, bounds.contains(point) else { hide(); return }
+        let xPixel = min(image.width - 1, Int((point.x - bounds.minX) * CGFloat(image.width) / bounds.width))
+        let yPixel = min(image.height - 1, Int((bounds.maxY - point.y) * CGFloat(image.height) / bounds.height))
+        if sampledImage !== image || sample?.x != xPixel || sample?.y != yPixel {
+            guard let next = PixelSample(image: image, point: point, bounds: bounds, context: samplingContext) else { hide(); return }
+            sampledImage = image
+            sample = next
+            let area = CGRect(x: next.x - 13, y: next.y - 4, width: 27, height: 9)
+            let cropped = area.intersection(CGRect(x: 0, y: 0, width: image.width, height: image.height))
+            preview = image.cropping(to: cropped)
+            previewRect = CGRect(x: (cropped.minX - area.minX) * 9, y: 47 + (area.maxY - cropped.maxY) * 9,
+                                 width: cropped.width * 9, height: cropped.height * 9)
+            needsDisplay = true
+        }
         let popup: NSPanel
         if let panel { popup = panel } else {
             popup = NSPanel(contentRect: CGRect(x: 0, y: 0, width: 243, height: 128),
@@ -87,7 +99,6 @@ final class PixelLoupe: NSView {
             window.addChildWindow(popup, ordered: .above)
             host = window
         }
-        needsDisplay = true
     }
 
     func hide() {

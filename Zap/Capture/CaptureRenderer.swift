@@ -57,6 +57,16 @@ enum CaptureRenderer {
         return data as Data
     }
 
+    /// Encode an immutable render away from the event loop. Only a confirmed
+    /// save has a destination; the same PNG bytes can be published for copy.
+    static func exportPNG(_ image: CGImage, to url: URL? = nil) async throws -> Data {
+        try Task.checkCancellation()
+        guard let data = pngData(from: image) else { throw CocoaError(.fileWriteUnknown) }
+        try Task.checkCancellation()
+        if let url { try data.write(to: url, options: .atomic) }
+        return data
+    }
+
     private static func makeContext(for base: CGImage) -> CGContext? {
         let width = base.width
         let height = base.height

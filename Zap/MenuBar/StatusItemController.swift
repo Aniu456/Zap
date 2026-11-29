@@ -30,6 +30,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(shortcutItem(L10n.openCapture, action: #selector(openCapture), chord: SettingsStore.shared.captureHotkey))
         menu.addItem(.separator())
 
+        ScreenRecordingPermission.shared.refresh()
+        AccessibilityPermission.shared.refresh()
         let recording = ScreenRecordingPermission.shared.isTrusted
         let recordingItem = NSMenuItem(
             title: recording ? L10n.screenRecordingGranted : L10n.screenRecordingMissing,

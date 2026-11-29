@@ -22,11 +22,12 @@ final class CaptureSaveTests: XCTestCase {
         return (session, window)
     }
 
-    private func save(_ session: CaptureSession) throws {
+    private func save(_ session: CaptureSession) async throws {
         let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero,
             modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
             characters: "s", charactersIgnoringModifiers: "s", isARepeat: false, keyCode: 1))
         session.keyDown(event)
+        await session.exportTask?.value
     }
 
     func testSuccessfulSaveWritesPNGAndClosesSessionOnce() async throws {
@@ -38,13 +39,13 @@ final class CaptureSaveTests: XCTestCase {
             if case .saved? = $0 { saved += 1 }
         }
         defer { session.cancel() }
-        try save(session)
+        try await save(session)
         let image = try XCTUnwrap(NSBitmapImageRep(data: Data(contentsOf: url)))
         XCTAssertEqual(image.pixelsWide, 200)
         XCTAssertEqual(image.pixelsHigh, 120)
         XCTAssertEqual(saved, 1)
         XCTAssertFalse(window.isVisible)
-        try save(session)
+        try await save(session)
         XCTAssertEqual(calls, 1)
         XCTAssertEqual(saved, 1)
     }
@@ -54,7 +55,7 @@ final class CaptureSaveTests: XCTestCase {
         let (session, window) = try await makeSession(choose: { _ in nil }) { _ in completions += 1 }
         defer { session.cancel() }
         let selection = session.canvasState(for: 1)?.selection
-        try save(session)
+        try await save(session)
         XCTAssertEqual(completions, 0)
         XCTAssertTrue(window.isVisible)
         XCTAssertEqual(window.level, .screenSaver)
@@ -70,12 +71,12 @@ final class CaptureSaveTests: XCTestCase {
             if case .saved? = $0 { saved += 1 }
         }
         defer { session.cancel() }
-        try save(session)
+        try await save(session)
         XCTAssertEqual(saved, 0)
         XCTAssertTrue(window.isVisible)
         XCTAssertEqual(window.level, .screenSaver)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try save(session)
+        try await save(session)
         XCTAssertEqual(saved, 1)
         XCTAssertFalse(window.isVisible)
         XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))

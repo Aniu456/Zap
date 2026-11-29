@@ -102,6 +102,8 @@ final class PinWindowController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         for item in menu.items {
+            item.isEnabled = editor?.exportTask == nil || item.action == #selector(close)
+            guard item.isEnabled else { continue }
             switch item.action {
             case #selector(undoEdit): item.isEnabled = editor?.canUndo ?? !snapshot.undo.isEmpty
             case #selector(redoEdit): item.isEnabled = editor?.canRedo ?? !snapshot.redo.isEmpty
@@ -122,12 +124,23 @@ final class PinWindowController: NSObject, NSMenuDelegate {
     @objc private func finishEditing() { editor?.commit(pin: true) }
     @objc private func undoEdit() { edit().undo() }
     @objc private func redoEdit() { edit().redo() }
-    @objc private func copyPin() { edit().commit(pin: false) }
-    @objc private func savePin() {
-        let wasViewing = editor == nil
-        edit().saveToFile()
-        if wasViewing { editor?.cancel() }
+    @objc private func copyPin() {
+        if let editor { editor.commit(pin: false); return }
+        if let image = snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            ClipboardStore.shared.copyPin(image)
+        }
     }
+
+    @objc private func savePin() {
+        if let editor { editor.saveToFile(); return }
+        guard let url = CaptureSession.presentSavePanel(fileName: CaptureSession.defaultFileName()),
+              let image = snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+        PendingFileOperations.shared.start {
+            do { _ = try await CaptureRenderer.exportPNG(image, to: url) }
+            catch { NSApp.presentError(error) }
+        }
+    }
+
     @objc private func zoomIn() { finishEditing(); scale(by: 1.2) }
     @objc private func zoomOut() { finishEditing(); scale(by: 1 / 1.2) }
     @objc private func resetZoom() { finishEditing(); scale(to: 1) }

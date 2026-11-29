@@ -10,12 +10,29 @@ struct RankedClip: Identifiable {
     let match: FuzzyMatch
 }
 
+private final class ClipboardSearchText {
+    let text: String
+    let characterCount: Int
+    let alphabet: FuzzyMatcher.Alphabet?
+
+    init(_ item: ClipboardItem) {
+        text = item.searchableText
+        characterCount = text.count
+        // Short titles are cheaper to scan directly.
+        alphabet = text.utf8.count >= 256 ? FuzzyMatcher.Alphabet(text) : nil
+    }
+}
+
 @MainActor
 final class ClipboardStore: ObservableObject {
     static let shared = ClipboardStore()
 
     @Published private(set) var items: [ClipboardItem] = [] {
-        didSet { cachedRanking = nil }
+        didSet {
+            cachedRanking = nil
+            searchTexts = Self.makeSearchCache()
+            if !searchQuery.isEmpty { startSearch() }
+        }
     }
 
     @Published private(set) var pasteboardItemID: UUID?
@@ -25,11 +42,19 @@ final class ClipboardStore: ObservableObject {
     private var selectedChangeCount: Int?
     private var sources: [String: (name: String, icon: NSImage)] = [:]
 
-    func sourceApp(_ bundleID: String) -> (name: String, icon: NSImage)? {
+    private var loadingSources: [String: Task<(String, NSImage)?, Never>] = [:]
+
+    func sourceApp(_ bundleID: String) async -> (name: String, icon: NSImage)? {
         if let source = sources[bundleID] { return source }
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
-        let source = (url.deletingPathExtension().lastPathComponent, NSWorkspace.shared.icon(forFile: url.path))
+        if let pending = loadingSources[bundleID] { return await pending.value }
+        let task = Task.detached(priority: .utility) { () -> (String, NSImage)? in
+            guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+            return (url.deletingPathExtension().lastPathComponent, NSWorkspace.shared.icon(forFile: url.path))
+        }
+        loadingSources[bundleID] = task
+        let source = await task.value
         sources[bundleID] = source
+        loadingSources[bundleID] = nil
         return source
     }
 
@@ -71,7 +96,7 @@ final class ClipboardStore: ObservableObject {
     }
 
     func load() {
-        discardPasteFiles()
+        discardPasteFiles(includingStale: true)
         do {
             let directory = try directory ?? Self.prepareDirectories()
             load(from: directory)
@@ -84,33 +109,65 @@ final class ClipboardStore: ObservableObject {
     func load(from directory: URL) {
         guard persistence.flush() else { return }
         self.directory = directory
+        installHistory(Self.readHistory(in: directory))
+    }
+
+    private var pendingInput: Task<Void, Never>?
+    private var inputVersion = 0
+
+    func enqueueInput(_ operation: @escaping @MainActor () async -> Void) {
+        inputVersion &+= 1
+        let version = inputVersion
+        let previous = pendingInput
+        pendingInput = Task {
+            await previous?.value
+            await operation()
+            if version == inputVersion { pendingInput = nil }
+        }
+    }
+
+    var pendingWork: Task<Void, Never>? { pendingInput }
+
+    func startLoading() {
+        discardPasteFiles(includingStale: true)
+        enqueueInput {
+            let root = self.directory
+            let loaded = await Task.detached(priority: .userInitiated) {
+                guard let directory = try? root ?? Self.prepareDirectories() else { return nil as (URL, HistoryUpdate)? }
+                return (directory, Self.readHistory(in: directory))
+            }.value
+            guard let (directory, history) = loaded else { return }
+            self.directory = directory
+            self.installHistory(history)
+        }
+    }
+
+    private nonisolated static func readHistory(in directory: URL) -> HistoryUpdate {
         let url = directory.appendingPathComponent("history.json")
         do {
             let decoded: [ClipboardItem]
             do {
-                let data = try Data(contentsOf: url)
-                decoded = try JSONDecoder().decode([ClipboardItem].self, from: data)
+                decoded = try JSONDecoder().decode([ClipboardItem].self, from: Data(contentsOf: url))
             } catch CocoaError.fileReadNoSuchFile {
-                // The first PNG may have been written before the first index was saved.
                 decoded = []
             }
-            // Compare against the durable index before evicting any indexed rows.
             removeOrphanedImages(in: directory, referencedBy: decoded)
-            let update = ClipboardHistory.applyingLimits(decoded)
-            items = update.items
-            indexImages()
-            guard !update.removed.isEmpty else { return }
-            deleteFiles(for: update.removed)
-            save()
-            // Load-time eviction must hit disk immediately; delayed writes would
-            // leave the old history.json and image files in place.
-            _ = flush()
+            return ClipboardHistory.applyingLimits(decoded)
         } catch {
-            items = []
+            return HistoryUpdate(items: [], removed: [])
         }
     }
 
-    private func removeOrphanedImages(in directory: URL, referencedBy history: [ClipboardItem]) {
+    private func installHistory(_ update: HistoryUpdate) {
+        items = update.items
+        indexImages()
+        guard !update.removed.isEmpty else { return }
+        deleteFiles(for: update.removed)
+        save()
+        _ = flush()
+    }
+
+    private nonisolated static func removeOrphanedImages(in directory: URL, referencedBy history: [ClipboardItem]) {
         let images = directory.appendingPathComponent("images", isDirectory: true)
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey]
         guard (try? images.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false,
@@ -145,7 +202,7 @@ final class ClipboardStore: ObservableObject {
         persistence.flush()
     }
 
-    func recordText(_ text: String, source: String? = nil) {
+    func recordText(_ text: String, source: String? = nil, changeCount: Int? = nil) {
         guard ClipboardPolicy.acceptsText(text) else { return }
         let item = ClipboardItem(
             id: UUID(),
@@ -156,67 +213,62 @@ final class ClipboardStore: ObservableObject {
             createdAt: Date(),
             byteCount: text.utf8.count, sourceBundleID: source
         )
-        apply(item)
+        apply(item, changeCount: changeCount)
+    }
+
+    private var pinCopy: Task<Void, Never>?
+
+    func copyPin(_ image: CGImage) {
+        let originalCount = pasteboard.changeCount
+        pinCopy?.cancel()
+        pinCopy = PendingFileOperations.shared.start { [self] in
+            guard let data = try? await CaptureRenderer.exportPNG(image), !Task.isCancelled,
+                  pasteboard.changeCount == originalCount else { return }
+            publishCapturedPNG(data, caption: L10n.captureCaption)
+        }
     }
 
     /// Puts a capture on the system pasteboard and into history.
     /// Returns false when the PNG is outside the history size limit; the pasteboard write still happens.
     @discardableResult
     func publishCapturedPNG(_ data: Data, caption: String) -> Bool {
-        clearPasteboardSelection()
-        isApplyingPasteboard = true
-        pasteboard.clearContents()
-        if let image = NSImage(data: data) {
-            pasteboard.writeObjects([image])
-        }
-        pasteboard.setData(data, forType: .png)
-        ignoredChangeCounts.insert(pasteboard.changeCount)
-        isApplyingPasteboard = false
+        guard writePNG(data, id: nil) else { return false }
         guard ClipboardPolicy.acceptsImageByteCount(data.count) else { return false }
-        recordImageData(data, caption: caption, source: Bundle.main.bundleIdentifier)
+        let count = pasteboard.changeCount
+        enqueueInput {
+            await self.ingestPNG(data, caption: caption, source: Bundle.main.bundleIdentifier, changeCount: count)
+        }
         return true
     }
 
-    /// `data` must be PNG bytes.
-    func recordImageData(_ data: Data, caption: String?, source: String? = nil) {
-        guard ClipboardPolicy.acceptsImageByteCount(data.count) else { return }
-        let hash = Self.fingerprint(data)
-        let storedCaption = caption.flatMap { ClipboardPolicy.acceptsText($0) ? $0 : nil }
-        if items.contains(where: { $0.kind == .image && $0.contentHash == hash }) {
-            let placeholder = ClipboardItem(
-                id: UUID(),
-                kind: .image,
-                text: storedCaption,
-                imageFilename: nil,
-                contentHash: hash,
-                createdAt: Date(),
-                byteCount: data.count, sourceBundleID: source
-            )
-            apply(placeholder)
-            return
-        }
-        guard let directory = directory ?? (try? Self.prepareDirectories()) else { return }
+    func ingestPNG(_ data: Data, caption: String?, source: String? = nil, changeCount: Int? = nil) async {
+        guard ClipboardPolicy.acceptsImageByteCount(data.count),
+              let directory = directory ?? (try? Self.prepareDirectories()) else { return }
         self.directory = directory
-        let filename = UUID().uuidString + ".png"
-        let url = directory.appendingPathComponent("images", isDirectory: true).appendingPathComponent(filename)
-        do {
-            try data.write(to: url, options: .atomic)
-        } catch {
-            return
+        let hash = await Task.detached(priority: .utility) { Self.fingerprint(data) }.value
+        var filename: String?
+        if !items.contains(where: { $0.kind == .image && $0.contentHash == hash }) {
+            let name = UUID().uuidString + ".png"
+            let url = directory.appendingPathComponent("images").appendingPathComponent(name)
+            do {
+                try await Task.detached(priority: .utility) { try data.write(to: url, options: .atomic) }.value
+            } catch { return }
+            filename = name
         }
-        let item = ClipboardItem(
-            id: UUID(),
-            kind: .image,
-            text: storedCaption,
-            imageFilename: filename,
-            contentHash: hash,
-            createdAt: Date(),
-            byteCount: data.count, sourceBundleID: source
-        )
-        apply(item)
+        let item = ClipboardItem(id: UUID(), kind: .image, text: caption, imageFilename: filename,
+                                 contentHash: hash, createdAt: Date(), byteCount: data.count, sourceBundleID: source)
+        apply(item, changeCount: changeCount)
     }
 
     func removeAll() {
+        if pendingInput != nil {
+            enqueueInput { self.clearHistory() }
+        } else {
+            clearHistory()
+        }
+    }
+
+    private func clearHistory() {
         let removed = items
         clearPasteboardSelection()
         items = []
@@ -243,22 +295,77 @@ final class ClipboardStore: ObservableObject {
         save()
     }
 
+    private static func makeSearchCache() -> NSCache<NSUUID, ClipboardSearchText> {
+        let cache = NSCache<NSUUID, ClipboardSearchText>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 12 * 1024 * 1024
+        return cache
+    }
+
+    private var searchTexts = makeSearchCache()
+    private var searchQuery = ""
+    private(set) var searchTask: Task<Void, Never>?
+    private var searchVersion = 0
+    @Published private var searchRows: [RankedClip] = []
+
+    var visibleRows: [RankedClip] {
+        searchQuery.isEmpty ? ranked(matching: "") : searchRows
+    }
+
+    func search(_ query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed != searchQuery else { return }
+        searchQuery = trimmed
+        searchRows = []
+        startSearch()
+    }
+
+    private func startSearch() {
+        searchTask?.cancel()
+        searchVersion &+= 1
+        guard !searchQuery.isEmpty else { searchTask = nil; return }
+        let version = searchVersion
+        searchTask = Task.detached(priority: .userInitiated) { [weak self, items, searchQuery, searchTexts] in
+            let rows = Self.computeRanking(items, matching: searchQuery, cache: searchTexts)
+            guard !Task.isCancelled else { return }
+            await self?.publishSearch(rows, version: version)
+        }
+    }
+
+    private func publishSearch(_ rows: [RankedClip], version: Int) {
+        guard version == searchVersion else { return }
+        searchRows = rows
+        searchTask = nil
+    }
+
     func ranked(matching query: String) -> [RankedClip] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if let cachedRanking, cachedRanking.query == trimmed { return cachedRanking.rows }
-        let rows = computeRanking(matching: trimmed)
+        let rows = Self.computeRanking(items, matching: trimmed, cache: searchTexts)
         cachedRanking = (trimmed, rows)
         return rows
     }
 
-    private func computeRanking(matching trimmed: String) -> [RankedClip] {
+    private nonisolated static func computeRanking(_ items: [ClipboardItem], matching trimmed: String,
+                                                  cache: NSCache<NSUUID, ClipboardSearchText>) -> [RankedClip] {
         if trimmed.isEmpty {
             return ClipboardHistory.sortedForDisplay(items).map {
                 RankedClip(item: $0, match: FuzzyMatch(score: 0, indices: []))
             }
         }
+        let query = FuzzyMatcher.PreparedQuery(trimmed)
         return items.compactMap { item in
-            let match = FuzzyMatcher.match(query: trimmed, candidate: item.searchableText)
+            guard !Task.isCancelled else { return nil }
+            let key = item.id as NSUUID
+            let candidate: ClipboardSearchText
+            if let cached = cache.object(forKey: key) {
+                candidate = cached
+            } else {
+                candidate = ClipboardSearchText(item)
+                cache.setObject(candidate, forKey: key, cost: candidate.text.utf8.count)
+            }
+            let match = candidate.alphabet?.mayMatch(query) == false ? nil
+                : FuzzyMatcher.match(query: query, candidate: candidate.text, characterCount: candidate.characterCount)
             let ocrHit = match == nil && item.matchesRecognizedText(trimmed)
             guard let match = match ?? (ocrHit ? FuzzyMatch(score: 1, indices: []) : nil) else { return nil }
             return RankedClip(item: item, match: match)
@@ -272,47 +379,26 @@ final class ClipboardStore: ObservableObject {
         }
     }
 
-    func thumbnail(for item: ClipboardItem, pointSize: CGFloat = 32, scale: CGFloat = 2) -> NSImage? {
-        guard item.kind == .image, let name = item.imageFilename, let directory,
-              pointSize.isFinite, scale.isFinite, pointSize > 0, scale > 0 else { return nil }
-        let pixels = Int(min(1280, ceil(pointSize * scale)))
-        let key = "\(name):\(pixels)" as NSString
-        if let cached = thumbnails.object(forKey: key) { return cached }
-        let url = directory.appendingPathComponent("images", isDirectory: true).appendingPathComponent(name)
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [
-            kCGImageSourceShouldCache: false
-        ] as CFDictionary),
-        let bitmap = CGImageSourceCreateThumbnailAtIndex(source, 0, [
+    nonisolated static func decodePreview(url: URL, pixels: Int) async -> CGImage? {
+        guard pixels > 0, let source = CGImageSourceCreateWithURL(url as CFURL,
+            [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceThumbnailMaxPixelSize: pixels,
             kCGImageSourceShouldCacheImmediately: true
-        ] as CFDictionary) else { return nil }
-        let representation = NSBitmapImageRep(cgImage: bitmap)
-        let image = NSImage(size: NSSize(width: bitmap.width, height: bitmap.height))
-        image.addRepresentation(representation)
-        thumbnails.setObject(image, forKey: key, cost: bitmap.bytesPerRow * bitmap.height)
-        return image
+        ] as CFDictionary)
     }
 
     /// List rows decode on a worker; completing one icon only refreshes that row's icon.
-    func loadThumbnail(for item: ClipboardItem, scale: CGFloat) async -> NSImage? {
+    func loadThumbnail(for item: ClipboardItem, pointSize: CGFloat = 32, scale: CGFloat) async -> NSImage? {
         guard item.kind == .image, let name = item.imageFilename, let directory,
-              scale.isFinite, scale > 0 else { return nil }
-        let pixels = Int(min(1280, ceil(32 * scale)))
+              pointSize.isFinite, pointSize > 0, scale.isFinite, scale > 0 else { return nil }
+        let pixels = Int(min(1280, ceil(pointSize * scale)))
         let key = "\(name):\(pixels)" as NSString
         if let cached = thumbnails.object(forKey: key) { return cached }
         let url = directory.appendingPathComponent("images").appendingPathComponent(name)
-        let bitmap = await Task.detached(priority: .userInitiated) { () -> CGImage? in
-            guard let source = CGImageSourceCreateWithURL(url as CFURL,
-                [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
-            return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceThumbnailMaxPixelSize: pixels,
-                kCGImageSourceShouldCacheImmediately: true
-            ] as CFDictionary)
-        }.value
+        let bitmap = await Self.decodePreview(url: url, pixels: pixels)
         guard !Task.isCancelled, let bitmap else { return nil }
         let image = NSImage(size: NSSize(width: bitmap.width, height: bitmap.height))
         image.addRepresentation(NSBitmapImageRep(cgImage: bitmap))
@@ -320,26 +406,39 @@ final class ClipboardStore: ObservableObject {
         return image
     }
 
-    @discardableResult
-    func placeOnPasteboard(_ item: ClipboardItem) -> Bool {
+    private func writePNG(_ data: Data, id: UUID?) -> Bool {
         discardPasteFiles()
+        let item = NSPasteboardItem()
+        item.setData(data, forType: .png)
+        let provider = PasteDataProvider(payload: [.png: data], onRead: {})
+        item.setDataProvider(provider, forTypes: [.tiff])
+        pasteProviders = [provider]
+        return writePasteboard(id: id) { $0.writeObjects([item]) }
+    }
+
+    @discardableResult
+    func placeOnPasteboard(_ item: ClipboardItem) async -> Bool {
+        guard !Task.isCancelled else { return false }
         switch item.kind {
         case .text:
             guard let text = item.text else { return false }
+            discardPasteFiles()
             return writePasteboard(id: item.id) { $0.setString(text, forType: .string) }
         case .image:
-            guard let data = pngData(for: item) else { return false }
-            return writePasteboard(id: item.id) { board in
-                if let image = NSImage(data: data) { board.writeObjects([image]) }
-                return board.setData(data, forType: .png)
-            }
+            let count = pasteboard.changeCount
+            guard let url = imageURL(for: item) else { return false }
+            let data = await Task.detached(priority: .userInitiated) { try? Data(contentsOf: url) }.value
+            guard !Task.isCancelled, pasteboard.changeCount == count, let data,
+                  items.contains(where: { $0.id == item.id && $0.imageFilename == item.imageFilename }) else { return false }
+            return writePNG(data, id: item.id)
         }
     }
 
     /// Writes one paste step. Data is handed out lazily so `onRead` fires the moment the target app
     /// actually reads it, which lets a multi-step paste move on without a fixed pause.
     @discardableResult
-    func placeStepOnPasteboard(_ step: ClipboardItem.PasteStep, onRead: @escaping () -> Void = {}) -> Bool {
+    func placeStepOnPasteboard(_ step: ClipboardItem.PasteStep, canPublish: () -> Bool = { true },
+                              onRead: @escaping () -> Void = {}) async -> Bool {
         var payloads: [[NSPasteboard.PasteboardType: Data]] = []
         switch step {
         case .text(let text):
@@ -347,17 +446,25 @@ final class ClipboardStore: ObservableObject {
         case .images(let items):
             if pasteFolder == nil { beginPasteBatch() }
             let folder = pasteFolder
-            for item in items {
-                guard let png = pngData(for: item) else { continue }
-                var payload: [NSPasteboard.PasteboardType: Data] = [.png: png]
-                if let folder {
-                    pasteImageCount += 1
-                    let url = folder.appendingPathComponent("image-\(String(format: "%04d", pasteImageCount)).png")
-                    if (try? png.write(to: url)) != nil { payload[.fileURL] = Data(url.absoluteString.utf8) }
+            let count = pasteboard.changeCount
+            let inputs = items.compactMap(imageURL(for:))
+            let firstNumber = pasteImageCount + 1
+            pasteImageCount += inputs.count
+            payloads = await Task.detached(priority: .userInitiated) {
+                inputs.enumerated().compactMap { index, source in
+                    guard let png = try? Data(contentsOf: source) else { return nil }
+                    var payload: [NSPasteboard.PasteboardType: Data] = [.png: png]
+                    if let folder {
+                        let name = String(format: "image-%04d.png", firstNumber + index)
+                        let url = folder.appendingPathComponent(name)
+                        if (try? png.write(to: url)) != nil { payload[.fileURL] = Data(url.absoluteString.utf8) }
+                    }
+                    return payload
                 }
-                payloads.append(payload)
-            }
+            }.value
+            guard count == pasteboard.changeCount, pasteFolder == folder else { return false }
         }
+        guard !Task.isCancelled, canPublish() else { return false }
         guard !payloads.isEmpty else { return false }
         // Report once, after the target has read every item, so the next step never clears data still being pasted.
         var unread = payloads.count
@@ -390,9 +497,11 @@ final class ClipboardStore: ObservableObject {
 
     /// Pasted image files are only needed while their batch is on the clipboard. Called when the clipboard
     /// moves on (another paste from here, or a new copy anywhere), at launch, and at quit.
-    func discardPasteFiles() {
+    func discardPasteFiles(includingStale: Bool = false) {
         pasteProviders.removeAll()
-        try? FileManager.default.removeItem(at: Self.pasteRoot)
+        if pasteFolder != nil || includingStale {
+            try? FileManager.default.removeItem(at: Self.pasteRoot)
+        }
         pasteFolder = nil
         pasteImageCount = 0
     }
@@ -453,54 +562,73 @@ final class ClipboardStore: ObservableObject {
         }
     }
 
-    func edit(_ original: ClipboardItem, text: String? = nil, quarterTurns: Int = 0) -> Bool {
-        guard var item = items.first(where: { $0.id == original.id && $0.contentHash == original.contentHash }) else { return false }
-        let data: Data
-        if item.kind == .text {
-            guard let text, ClipboardPolicy.acceptsText(text) else { return false }
-            data = Data(text.utf8)
-            item.text = text
-        } else {
-            guard quarterTurns % 4 != 0 else { return true }
-            guard let url = imageURL(for: item), let image = CIImage(contentsOf: url) else { return false }
-            let orientations: [CGImagePropertyOrientation] = [.up, .right, .down, .left]
-            let rotated = image.oriented(orientations[quarterTurns % 4])
-            guard let png = CIContext().pngRepresentation(of: rotated, format: .RGBA8, colorSpace: CGColorSpaceCreateDeviceRGB()),
-                  ClipboardPolicy.acceptsImageByteCount(png.count) else { return false }
-            data = png
-        }
-        item.contentHash = Self.fingerprint(data)
-        guard !items.contains(where: { $0.id != item.id && $0.kind == item.kind && $0.contentHash == item.contentHash }) else { return false }
-        if item.kind == .image {
-            item.imageFilename = UUID().uuidString + ".png"
-            item.recognizedText = nil
-            guard let url = imageURL(for: item) else { return false }
-            do { try data.write(to: url, options: .atomic) } catch { return false }
-            deleteFiles(for: [original])
-        }
+    func edit(_ original: ClipboardItem, text: String?) -> Bool {
+        guard original.kind == .text, let text, ClipboardPolicy.acceptsText(text),
+              var item = items.first(where: { $0.id == original.id && $0.contentHash == original.contentHash }) else { return false }
+        let data = Data(text.utf8)
+        item.text = text
         item.byteCount = data.count
+        item.contentHash = Self.fingerprint(data)
+        return installEdit(item, replacing: original)
+    }
+
+    private nonisolated static let rotationContext = CIContext()
+
+    func rotate(_ original: ClipboardItem, quarterTurns: Int) async -> Bool {
+        let turns = (quarterTurns % 4 + 4) % 4
+        guard turns != 0 else { return true }
+        guard let url = imageURL(for: original) else { return false }
+        let name = UUID().uuidString + ".png"
+        let destination = url.deletingLastPathComponent().appendingPathComponent(name)
+        let prepared = await Task.detached(priority: .userInitiated) { () -> (String, Data)? in
+            guard let image = CIImage(contentsOf: url) else { return nil }
+            let orientations: [CGImagePropertyOrientation] = [.up, .right, .down, .left]
+            let rotated = image.oriented(orientations[turns])
+            guard let data = Self.rotationContext.pngRepresentation(of: rotated, format: .RGBA8,
+                      colorSpace: CGColorSpaceCreateDeviceRGB()), ClipboardPolicy.acceptsImageByteCount(data.count),
+                  (try? data.write(to: destination, options: .atomic)) != nil else { return nil }
+            return (Self.fingerprint(data), data)
+        }.value
+        guard let (hash, data) = prepared else { return false }
+        guard var item = items.first(where: { $0.id == original.id && $0.contentHash == original.contentHash }) else {
+            try? FileManager.default.removeItem(at: destination)
+            return false
+        }
+        item.contentHash = hash
+        item.byteCount = data.count
+        item.imageFilename = name
+        item.recognizedText = nil
+        guard installEdit(item, replacing: original, png: data) else {
+            try? FileManager.default.removeItem(at: destination)
+            return false
+        }
+        return true
+    }
+
+    private func installEdit(_ item: ClipboardItem, replacing original: ClipboardItem, png: Data? = nil) -> Bool {
+        guard !items.contains(where: { $0.id != item.id && $0.kind == item.kind && $0.contentHash == item.contentHash }) else { return false }
+        if item.imageFilename != original.imageFilename { deleteFiles(for: [original]) }
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return false }
         items[index] = item
         let update = ClipboardHistory.applyingLimits(items)
         items = update.items
         deleteFiles(for: update.removed)
         save()
-        if pasteboardItemID == item.id && selectedChangeCount == pasteboard.changeCount { placeOnPasteboard(item) }
+        if pasteboardItemID == item.id && selectedChangeCount == pasteboard.changeCount {
+            if let png { _ = writePNG(png, id: item.id) }
+            else if let text = item.text {
+                _ = writePasteboard(id: item.id) { $0.setString(text, forType: .string) }
+            }
+        }
         indexImages()
         return true
-    }
-
-    private func pngData(for item: ClipboardItem) -> Data? {
-        guard let directory, let name = item.imageFilename else { return nil }
-        let url = directory.appendingPathComponent("images", isDirectory: true).appendingPathComponent(name)
-        return try? Data(contentsOf: url)
     }
 
     func consumeIgnored(_ changeCount: Int) -> Bool {
         ignoredChangeCounts.remove(changeCount) != nil
     }
 
-    private func apply(_ item: ClipboardItem) {
+    private func apply(_ item: ClipboardItem, changeCount: Int? = nil) {
         let update = ClipboardHistory.inserting(
             item,
             into: items,
@@ -508,8 +636,10 @@ final class ClipboardStore: ObservableObject {
             diskBudget: ClipboardPolicy.maxDiskBytes
         )
         items = update.items
-        selectedChangeCount = pasteboard.changeCount
-        pasteboardItemID = items.first(where: { $0.contentHash == item.contentHash && $0.kind == item.kind })?.id
+        if changeCount == nil || changeCount == pasteboard.changeCount {
+            selectedChangeCount = pasteboard.changeCount
+            pasteboardItemID = items.first(where: { $0.contentHash == item.contentHash && $0.kind == item.kind })?.id
+        }
         deleteFiles(for: update.removed)
         save()
         if item.kind == .image { indexImages() }
@@ -522,7 +652,7 @@ final class ClipboardStore: ObservableObject {
         persistence.removeAfterSave(names, directory: directory)
     }
 
-    private static func prepareDirectories() throws -> URL {
+    private nonisolated static func prepareDirectories() throws -> URL {
         let base = try FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,
@@ -535,7 +665,7 @@ final class ClipboardStore: ObservableObject {
         return directory
     }
 
-    private static func fingerprint(_ data: Data) -> String {
+    private nonisolated static func fingerprint(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }

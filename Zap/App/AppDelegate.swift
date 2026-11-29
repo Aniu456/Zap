@@ -20,6 +20,30 @@ enum ZapMain {
     }
 }
 
+/// User-initiated exports and edits finish before macOS terminates the app.
+@MainActor
+final class PendingFileOperations {
+    static let shared = PendingFileOperations()
+    private var tasks: [UUID: Task<Void, Never>] = [:]
+
+    var isEmpty: Bool { tasks.isEmpty }
+
+    @discardableResult
+    func start(_ operation: @escaping @MainActor () async -> Void) -> Task<Void, Never> {
+        let id = UUID()
+        let task = Task {
+            defer { tasks[id] = nil }
+            await operation()
+        }
+        tasks[id] = task
+        return task
+    }
+
+    func drain() async {
+        while let task = tasks.values.first { await task.value }
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let updatePresenter = UpdatePresenter()
@@ -44,14 +68,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #endif
         self.updaterController = updaterController
 
+        statusItem = StatusItemController(updater: updaterController)
         FrontmostTracker.shared.start()
         AccessibilityPermission.shared.start()
         ScreenRecordingPermission.shared.start()
         HotkeyManager.shared.start()
         AppIndex.shared.start()
-        ClipboardStore.shared.load()
+        ClipboardStore.shared.startLoading()
         ClipboardMonitor.shared.start()
-        statusItem = StatusItemController(updater: updaterController)
         DispatchQueue.main.async {
             PaletteController.shared.prepareForFirstOpen()
         }
@@ -68,6 +92,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         PaletteController.shared.handleResign()
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        ClipboardMonitor.shared.stop()
+        let store = ClipboardStore.shared
+        let files = PendingFileOperations.shared
+        if files.isEmpty && store.pendingWork == nil { return .terminateNow }
+        Task {
+            await files.drain()
+            while let pending = store.pendingWork { await pending.value }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {

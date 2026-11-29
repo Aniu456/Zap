@@ -165,11 +165,13 @@ final class CaptureToolbar: NSView {
     }
 
     func setUndoEnabled(_ enabled: Bool) {
+        guard undoButton?.isEnabled != enabled else { return }
         undoButton?.isEnabled = enabled
         undoButton?.alphaValue = enabled ? 1 : 0.35
     }
 
     func setRedoEnabled(_ enabled: Bool) {
+        guard redoButton?.isEnabled != enabled else { return }
         redoButton?.isEnabled = enabled
         redoButton?.alphaValue = enabled ? 1 : 0.35
     }
