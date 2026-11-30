@@ -72,18 +72,18 @@ struct PaletteView: View {
     }
 
     private var launcherList: some View {
-        let rows = apps.ranked(matching: palette.query)
+        let rows = apps.visibleRows
         let duplicates = apps.duplicateNames
         return Group {
             if rows.isEmpty {
                 emptyState(
-                    title: apps.apps.isEmpty && apps.isScanning ? L10n.indexingApps : L10n.noAppMatch,
+                    title: (apps.apps.isEmpty && apps.isScanning) || apps.hasPendingResults ? L10n.indexingApps : L10n.noAppMatch,
                     message: nil
                 )
             } else {
                 scrollList(count: rows.count) { index in
                     let row = rows[index]
-                    resultButton(index: index, selected: safeIndex(rows.count) == index) {
+                    resultButton(app: row.app, index: index, selected: safeIndex(rows.count) == index) {
                         appIcon(row.app)
                         VStack(alignment: .leading, spacing: 2) {
                             highlighted(row.app.name, indices: row.match.indices)
@@ -165,10 +165,9 @@ struct PaletteView: View {
         }
     }
 
-    private func resultButton<Content: View>(index: Int, selected: Bool, @ViewBuilder content: () -> Content) -> some View {
+    private func resultButton<Content: View>(app: LaunchableApp, index: Int, selected: Bool, @ViewBuilder content: () -> Content) -> some View {
         Button {
-            palette.selectedIndex = index
-            palette.commitSelection()
+            palette.clickLauncherRow(app, index: index)
         } label: {
             HStack(spacing: 10) {
                 content()
@@ -181,7 +180,7 @@ struct PaletteView: View {
         .buttonStyle(.plain)
         .focusable(false)
         .onHover { inside in
-            if inside { palette.selectHoveredRow(index) }
+            if inside && !apps.hasPendingResults { palette.selectHoveredRow(index) }
         }
     }
 
@@ -371,15 +370,29 @@ struct PaletteView: View {
 
     private func highlighted(_ source: String, indices: [Int]) -> Text {
         guard !indices.isEmpty else { return Text(source) }
-        let hits = Set(indices)
         var result = AttributedString()
-        for (index, character) in source.enumerated() {
-            var piece = AttributedString(String(character))
-            if hits.contains(index) {
-                piece.font = .body.weight(.semibold)
+        var cursor = source.startIndex
+        var offset = 0
+        var i = 0
+        while i < indices.count {
+            let first = indices[i]
+            guard let start = source.index(cursor, offsetBy: first - offset, limitedBy: source.endIndex),
+                  start < source.endIndex else { break }
+            result.append(AttributedString(source[cursor..<start]))
+            var last = first
+            i += 1
+            while i < indices.count, indices[i] == last + 1 {
+                last += 1
+                i += 1
             }
-            result.append(piece)
+            let end = source.index(start, offsetBy: last - first + 1, limitedBy: source.endIndex) ?? source.endIndex
+            var hit = AttributedString(source[start..<end])
+            hit.font = .body.weight(.semibold)
+            result.append(hit)
+            cursor = end
+            offset = last + 1
         }
+        result.append(AttributedString(source[cursor...]))
         return Text(result)
     }
 
@@ -501,7 +514,7 @@ private struct ClipboardSource<Content: View>: View {
     }
 }
 
-private struct PaletteLoadedIcon: View {
+struct PaletteLoadedIcon: View {
     let id: String
     let symbol: String
     let size: CGFloat

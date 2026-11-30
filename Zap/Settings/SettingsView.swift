@@ -95,9 +95,9 @@ struct SettingsView: View {
             Section {
                 ForEach(settings.appShortcuts) { shortcut in
                     HStack {
-                        Image(nsImage: AppIndex.shared.icon(for: shortcut.app))
-                            .resizable()
-                            .frame(width: 24, height: 24)
+                        PaletteLoadedIcon(id: shortcut.app.path, symbol: "app", size: 24) {
+                            await AppIndex.shared.loadIcon(for: shortcut.app)
+                        }
                         HotkeyRow(title: shortcut.app.name, chord: shortcut.chord,
                                   warning: settings.appWarnings[shortcut.id]) { chord in
                             settings.setApplicationHotkey(chord, for: shortcut.id)

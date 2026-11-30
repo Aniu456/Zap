@@ -30,37 +30,111 @@ struct RankedApp: Identifiable {
     let match: FuzzyMatch
 }
 
+private struct LauncherSearchIndex: Sendable {
+    struct Entry: Sendable {
+        let app: LaunchableApp
+        let name: FuzzyMatcher.PreparedCandidate
+        let aliases: [FuzzyMatcher.PreparedCandidate]
+    }
+
+    let entries: [Entry]
+
+    init(apps: [LaunchableApp], savedAliases: [String: [String]]?, previous: LauncherSearchIndex?) {
+        let reusable = Dictionary((previous?.entries ?? []).map { ($0.app, $0) }, uniquingKeysWith: { first, _ in first })
+        entries = apps.map { app in
+            if let entry = reusable[app] { return entry }
+            let aliases: [String]
+            if let saved = savedAliases?[app.path] {
+                aliases = saved
+            } else {
+                var names = Set(app.pinyinNames)
+                names.insert(app.fileName)
+                if let bundle = app.bundleName { names.insert(bundle) }
+                names.remove(app.name)
+                aliases = Array(names)
+            }
+            return Entry(app: app, name: .init(app.name), aliases: aliases.map(FuzzyMatcher.PreparedCandidate.init))
+        }
+    }
+
+    var aliasesByPath: [String: [String]] {
+        Dictionary(entries.map { ($0.app.path, $0.aliases.map(\.text)) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func ranked(_ text: String) -> [RankedApp] {
+        let query = FuzzyMatcher.PreparedQuery(text)
+        var rows: [RankedApp] = []
+        for entry in entries {
+            guard !Task.isCancelled else { return [] }
+            let name = entry.name.match(query)
+            var best = name?.score
+            for alias in entry.aliases {
+                if let score = alias.match(query)?.score { best = max(best ?? score, score) }
+            }
+            if let best {
+                rows.append(RankedApp(app: entry.app, match: FuzzyMatch(score: best, indices: name?.indices ?? [])))
+            }
+        }
+        // Stable sorting keeps the catalog's localized alphabetical order for ties.
+        return rows.sorted { $0.match.score > $1.match.score }
+    }
+}
+
 @MainActor
 final class AppIndex: ObservableObject {
     static let shared = AppIndex()
 
     @Published private(set) var apps: [LaunchableApp] = []
     private(set) var duplicateNames = Set<String>()
-    private var aliasesByPath: [String: Set<String>] = [:]
+    @Published private(set) var visibleRows: [RankedApp] = []
+    private var emptyRows: [RankedApp] = []
+    private var preparedIndex: Task<LauncherSearchIndex, Never>?
+    private var initialLoad: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
+    private var query = ""
+    private var generation = 0
+    private var recentResults: [(String, [RankedApp])] = []
+
+    var hasPendingResults: Bool { searchTask != nil || (apps.isEmpty && initialLoad != nil) }
+
+    func waitForResults() async {
+        if apps.isEmpty { await initialLoad?.value }
+        while let searchTask, !Task.isCancelled { await searchTask.value }
+    }
     @Published private(set) var isScanning = false
 
+    private var loadingIcons: [LaunchableApp: Task<NSImage, Never>] = [:]
     private let icons = NSCache<NSString, NSImage>()
-    private var cachedRanking: (query: String, rows: [RankedApp])?
+    private var needsAliasBackfill = false
     private var lastScan = Date.distantPast
     private let recentKey = "zap.recentApps"
     private var watchers: [DispatchSourceFileSystemObject] = []
     private var rescanWork: DispatchWorkItem?
     private var scanInFlight = false
+    private var rescanRequested = false
 
-    private init() { icons.countLimit = 128 }
+    init() { icons.countLimit = 128 }
 
     func start() {
         watchInstallLocations()
         scanInFlight = true
-        Task {
+        isScanning = true
+        initialLoad = Task {
             let cached = await Task.detached(priority: .userInitiated) {
-                AppIndexStore.supportDirectory().flatMap(AppIndexStore.load)
+                AppIndexStore.supportDirectory().flatMap(AppIndexStore.loadSnapshot)
             }.value
-            if let cached, !cached.isEmpty {
-                await installCatalog(cached)
+            if let cached {
+                needsAliasBackfill = cached.aliasesByPath == nil
+                await installCatalog(cached.apps, savedAliases: cached.aliasesByPath)
+                isScanning = false
+                initialLoad = nil
+                scanInFlight = false
+                rescan()
+            } else {
+                await apply(AppScanner.scan())
+                initialLoad = nil
+                isScanning = false
             }
-            scanInFlight = false
-            rescan()
         }
     }
 
@@ -73,55 +147,55 @@ final class AppIndex: ObservableObject {
         }
     }
 
-    func ranked(matching query: String) -> [RankedApp] {
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let cachedRanking, cachedRanking.query == trimmed { return cachedRanking.rows }
-        let rows = rank(trimmed)
-        cachedRanking = (trimmed, rows)
-        return rows
+    func search(_ text: String) {
+        let next = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard next != query else { return }
+        query = next
+        refreshResults()
     }
 
-    func icon(for app: LaunchableApp) -> NSImage {
-        let key = app.path as NSString
-        if let cached = icons.object(forKey: key) { return cached }
-        let image = NSWorkspace.shared.icon(forFile: app.path)
-        icons.setObject(image, forKey: key)
-        return image
+    private func refreshResults() {
+        generation &+= 1
+        searchTask?.cancel()
+        searchTask = nil
+        guard !query.isEmpty, let preparedIndex else {
+            visibleRows = query.isEmpty ? emptyRows : []
+            return
+        }
+        if let cached = recentResults.first(where: { $0.0 == query }) {
+            visibleRows = cached.1
+            return
+        }
+        let version = generation
+        searchTask = Task.detached(priority: .userInitiated) { [weak self, query] in
+            let index = await preparedIndex.value
+            guard !Task.isCancelled else { return }
+            let rows = index.ranked(query)
+            guard !Task.isCancelled else { return }
+            await self?.publish(rows, query: query, version: version)
+        }
+    }
+
+    private func publish(_ rows: [RankedApp], query: String, version: Int) {
+        guard generation == version else { return }
+        recentResults.append((query, rows))
+        if recentResults.count > 6 { recentResults.removeFirst() }
+        searchTask = nil
+        visibleRows = rows
     }
 
     func loadIcon(for app: LaunchableApp) async -> NSImage {
         let key = app.path as NSString
         if let cached = icons.object(forKey: key) { return cached }
-        let image = await Task.detached(priority: .userInitiated) {
-            NSWorkspace.shared.icon(forFile: app.path)
-        }.value
-        icons.setObject(image, forKey: key)
+        if let task = loadingIcons[app] { return await task.value }
+        let task = Task.detached(priority: .userInitiated) { NSWorkspace.shared.icon(forFile: app.path) }
+        loadingIcons[app] = task
+        let image = await task.value
+        if !task.isCancelled {
+            icons.setObject(image, forKey: key)
+            loadingIcons[app] = nil
+        }
         return image
-    }
-
-    private func rank(_ trimmed: String) -> [RankedApp] {
-        if trimmed.isEmpty {
-            return orderedForEmptyQuery().map { RankedApp(app: $0, match: FuzzyMatch(score: 0, indices: [])) }
-        }
-        var ranked: [RankedApp] = []
-        ranked.reserveCapacity(apps.count)
-        let query = FuzzyMatcher.PreparedQuery(trimmed)
-        for app in apps {
-            let nameMatch = FuzzyMatcher.match(query: query, candidate: app.name)
-            let aliasScore = aliasesByPath[app.path]?.compactMap {
-                FuzzyMatcher.match(query: query, candidate: $0)?.score
-            }.max()
-            guard let best = [nameMatch?.score, aliasScore]
-                .compactMap({ $0 }).max() else {
-                continue
-            }
-            ranked.append(RankedApp(app: app, match: FuzzyMatch(score: best, indices: nameMatch?.indices ?? [])))
-        }
-        ranked.sort { lhs, rhs in
-            if lhs.match.score != rhs.match.score { return lhs.match.score > rhs.match.score }
-            return lhs.app.name.localizedStandardCompare(rhs.app.name) == .orderedAscending
-        }
-        return ranked
     }
 
     func launch(_ app: LaunchableApp) {
@@ -139,7 +213,9 @@ final class AppIndex: ObservableObject {
     private func scheduleRescan() {
         rescanWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            self?.rescan()
+            guard let self else { return }
+            if self.scanInFlight { self.rescanRequested = true }
+            else { self.rescan() }
         }
         rescanWork = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: work)
@@ -147,6 +223,7 @@ final class AppIndex: ObservableObject {
 
     private func rescan() {
         guard !scanInFlight else { return }
+        rescanRequested = false
         scanInFlight = true
         if apps.isEmpty {
             isScanning = true
@@ -158,41 +235,51 @@ final class AppIndex: ObservableObject {
     }
 
     private func apply(_ found: [LaunchableApp]) async {
-        defer { scanInFlight = false }
+        defer {
+            scanInFlight = false
+            if rescanRequested { rescan() }
+        }
         if isScanning {
             isScanning = false
         }
         lastScan = Date()
         // A failed or empty walk must not replace a list the window is already showing.
         if found.isEmpty && !apps.isEmpty { return }
-        guard found != apps else { return }
-        icons.removeAllObjects()
-        await installCatalog(found)
+        if found != apps {
+            let retained = Set(found)
+            for old in apps where !retained.contains(old) {
+                icons.removeObject(forKey: old.path as NSString)
+                loadingIcons[old]?.cancel()
+                loadingIcons[old] = nil
+            }
+            await installCatalog(found)
+        } else if !needsAliasBackfill { return }
+        needsAliasBackfill = false
+        guard let preparedIndex else { return }
         await Task.detached(priority: .utility) {
+            let index = await preparedIndex.value
             if let directory = AppIndexStore.supportDirectory() {
-                AppIndexStore.save(found, to: directory)
+                AppIndexStore.save(found, aliases: index.aliasesByPath, to: directory)
             }
         }.value
     }
 
-    private func installCatalog(_ catalog: [LaunchableApp]) async {
-        let metadata = await Task.detached(priority: .userInitiated) {
+    func installCatalog(_ catalog: [LaunchableApp], savedAliases: [String: [String]]? = nil) async {
+        let (sorted, duplicates) = await Task.detached(priority: .userInitiated) {
+            let sorted = catalog.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
             var seen = Set<String>(), duplicates = Set<String>()
-            var aliases: [String: Set<String>] = [:]
-            for app in catalog {
-                if !seen.insert(app.name).inserted { duplicates.insert(app.name) }
-                var names = Set(app.pinyinNames)
-                names.insert(app.fileName)
-                if let bundle = app.bundleName { names.insert(bundle) }
-                names.remove(app.name)
-                aliases[app.path] = names
-            }
-            return (duplicates, aliases)
+            for app in sorted where !seen.insert(app.name).inserted { duplicates.insert(app.name) }
+            return (sorted, duplicates)
         }.value
-        duplicateNames = metadata.0
-        aliasesByPath = metadata.1
-        cachedRanking = nil
-        apps = catalog
+        let previous = preparedIndex
+        preparedIndex = Task.detached(priority: .utility) {
+            LauncherSearchIndex(apps: sorted, savedAliases: savedAliases, previous: await previous?.value)
+        }
+        duplicateNames = duplicates
+        recentResults.removeAll()
+        apps = sorted
+        updateEmptyRows()
+        refreshResults()
     }
 
     private func watchInstallLocations() {
@@ -224,15 +311,13 @@ final class AppIndex: ObservableObject {
         }
     }
 
-    private func orderedForEmptyQuery() -> [LaunchableApp] {
+    private func updateEmptyRows() {
         let recent = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
-        let order = Dictionary(uniqueKeysWithValues: recent.enumerated().map { ($1, $0) })
-        return apps.sorted { lhs, rhs in
-            let left = order[lhs.path] ?? Int.max
-            let right = order[rhs.path] ?? Int.max
-            if left != right { return left < right }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
+        let paths = Set(recent)
+        let byPath = Dictionary(apps.filter { paths.contains($0.path) }.map { ($0.path, $0) },
+                                uniquingKeysWith: { first, _ in first })
+        let ordered = recent.compactMap { byPath[$0] } + apps.filter { !paths.contains($0.path) }
+        emptyRows = ordered.map { RankedApp(app: $0, match: FuzzyMatch(score: 0, indices: [])) }
     }
 
     private func remember(_ app: LaunchableApp) {
@@ -242,8 +327,9 @@ final class AppIndex: ObservableObject {
         if recent.count > 12 {
             recent = Array(recent.prefix(12))
         }
-        cachedRanking = nil
         UserDefaults.standard.set(recent, forKey: recentKey)
+        updateEmptyRows()
+        if query.isEmpty { visibleRows = emptyRows }
     }
 }
 

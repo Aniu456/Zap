@@ -22,7 +22,7 @@ enum FuzzyMatcher {
 
     /// An insertion, substitution or deletion can account for at most one
     /// missing query character. Transpositions cannot introduce a character.
-    struct Alphabet {
+    struct Alphabet: Sendable {
         private let letters: Set<Character>
 
         init(_ text: String) {
@@ -40,6 +40,29 @@ enum FuzzyMatcher {
         }
     }
 
+    /// Short, stable launcher names are reused on every keystroke.
+    struct PreparedCandidate: Sendable {
+        let text: String
+        private let count: Int
+        private let alphabet: Alphabet
+        private let compact: [Character]
+
+        init(_ text: String) {
+            self.text = text
+            count = text.count
+            alphabet = Alphabet(text)
+            compact = text.map(FuzzyMatcher.foldCharacter).filter { !$0.isWhitespace }
+        }
+
+        func match(_ query: PreparedQuery) -> FuzzyMatch? {
+            guard !query.characters.isEmpty else { return FuzzyMatch(score: 0, indices: []) }
+            guard query.characters.count <= count + FuzzyMatcher.allowedEdits(query.characters.count),
+                  alphabet.mayMatch(query) else { return nil }
+            return FuzzyMatcher.subsequenceMatch(query: query.characters, candidate: text, count: count)
+                ?? FuzzyMatcher.typoMatch(query: query.characters, compact: compact)
+        }
+    }
+
     static func match(query: PreparedQuery, candidate: String, characterCount: Int? = nil) -> FuzzyMatch? {
         let queryChars = query.characters
         if queryChars.isEmpty {
@@ -52,7 +75,7 @@ enum FuzzyMatcher {
             return match
         }
         guard allowedEdits(queryChars.count) > 0 else { return nil }
-        return typoMatch(query: queryChars, candidate: candidate.map(foldCharacter))
+        return typoMatch(query: queryChars, compact: candidate.map(foldCharacter).filter { !$0.isWhitespace })
     }
 
     private static func subsequenceMatch(query: [Character], candidate: String, count: Int) -> FuzzyMatch? {
@@ -102,10 +125,9 @@ enum FuzzyMatcher {
 
     /// Used only when the query is not a subsequence. One edit for short names,
     /// two once the query is long enough that a second slip is still "nearby".
-    private static func typoMatch(query: [Character], candidate: [Character]) -> FuzzyMatch? {
+    private static func typoMatch(query: [Character], compact: [Character]) -> FuzzyMatch? {
         let limit = allowedEdits(query.count)
         guard limit > 0 else { return nil }
-        let compact = candidate.filter { !$0.isWhitespace }
         guard !compact.isEmpty, query.count <= compact.count + limit else { return nil }
         let distance = bestDistance(query: query, candidate: compact, limit: limit)
         guard distance <= limit else { return nil }

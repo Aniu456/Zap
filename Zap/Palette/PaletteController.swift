@@ -10,18 +10,23 @@ enum PaletteMode: String, Equatable {
 
 @MainActor
 final class PaletteController: ObservableObject {
-    static let shared = PaletteController()
+    static let shared = PaletteController(launcher: .shared, openApp: AppIndex.shared.launch)
+    private let launcher: AppIndex
+    private let openApp: (LaunchableApp) -> Void
 
     @Published var mode: PaletteMode = .launcher
     @Published var query: String = "" {
         didSet {
             guard query != oldValue else { return }
             pendingCommit?.cancel()
-            closePreview()
+            resetLauncherInput()
             selectedIndex = 0
             if mode == .clipboard {
+                closePreview()
                 ClipboardStore.shared.search(query)
                 updateVisibleClips(ClipboardStore.shared.visibleRows.map(\.id))
+            } else {
+                launcher.search(query)
             }
         }
     }
@@ -73,7 +78,10 @@ final class PaletteController: ObservableObject {
     private var keyMonitor: Any?
     private var clickMonitor: Any?
 
-    private init() {}
+    init(launcher: AppIndex, openApp: @escaping (LaunchableApp) -> Void) {
+        self.launcher = launcher
+        self.openApp = openApp
+    }
 
     func toggle(_ mode: PaletteMode) {
         if isPresented && self.mode == mode {
@@ -84,6 +92,8 @@ final class PaletteController: ObservableObject {
     }
 
     func show(_ mode: PaletteMode) {
+        resetLauncherInput()
+        launcher.search("")
         lastHoverLocation = NSEvent.mouseLocation
         pasteTask?.cancel()
         closePreview()
@@ -102,7 +112,7 @@ final class PaletteController: ObservableObject {
         panel.orderFrontRegardless()
         installKeyMonitor()
         installClickMonitor()
-        AppIndex.shared.refreshIfStale()
+        if mode == .launcher { launcher.refreshIfStale() }
         // makeKey on the same turn as installing the hosting view throws on newer AppKit.
         DispatchQueue.main.async { [weak self] in
             guard self?.isPresented == true else { return }
@@ -121,6 +131,7 @@ final class PaletteController: ObservableObject {
     }
 
     func hide() {
+        resetLauncherInput()
         pendingCommit?.cancel()
         closePreview()
         isPresented = false
@@ -137,7 +148,69 @@ final class PaletteController: ObservableObject {
         hide()
     }
 
+    private enum LauncherInput {
+        case move(Int)
+        case launch
+    }
+
+    private var launcherInput: [LauncherInput] = []
+    private var waitingForLauncher: Task<Void, Never>?
+
+    private func resetLauncherInput() {
+        waitingForLauncher?.cancel()
+        waitingForLauncher = nil
+        launcherInput.removeAll()
+    }
+
+    private func handleLauncherInput(_ input: LauncherInput) {
+        let index = launcher
+        if !index.hasPendingResults && waitingForLauncher == nil {
+            performLauncherInput(input)
+            return
+        }
+        launcherInput.append(input)
+        guard waitingForLauncher == nil else { return }
+        waitingForLauncher = Task {
+            await index.waitForResults()
+            guard !Task.isCancelled, mode == .launcher else { return }
+            let inputs = launcherInput
+            launcherInput.removeAll()
+            waitingForLauncher = nil
+            for input in inputs {
+                performLauncherInput(input)
+                if case .launch = input { break }
+            }
+        }
+    }
+
+    private func performLauncherInput(_ input: LauncherInput) {
+        let rows = launcher.visibleRows
+        guard !rows.isEmpty else { return }
+        switch input {
+        case .move(let delta):
+            moveVisibleSelection(delta)
+        case .launch:
+            let app = rows[min(selectedIndex, rows.count - 1)].app
+            hide()
+            openApp(app)
+        }
+    }
+
+    func clickLauncherRow(_ app: LaunchableApp, index: Int) {
+        let catalog = launcher
+        guard !catalog.hasPendingResults, catalog.visibleRows.indices.contains(index),
+              catalog.visibleRows[index].id == app.id else { return }
+        selectedIndex = index
+        hide()
+        catalog.launch(app)
+    }
+
     func moveSelection(_ delta: Int) {
+        if mode == .launcher { handleLauncherInput(.move(delta)) }
+        else { moveVisibleSelection(delta) }
+    }
+
+    private func moveVisibleSelection(_ delta: Int) {
         let count = currentCount()
         guard count > 0 else { return }
         clearSelection()
@@ -149,12 +222,7 @@ final class PaletteController: ObservableObject {
     func commitSelection() {
         switch mode {
         case .launcher:
-            let rows = AppIndex.shared.ranked(matching: query)
-            guard !rows.isEmpty else { return }
-            let index = min(selectedIndex, rows.count - 1)
-            let app = rows[index].app
-            hide()
-            AppIndex.shared.launch(app)
+            handleLauncherInput(.launch)
         case .clipboard:
             let store = ClipboardStore.shared
             if store.searchTask != nil {
@@ -336,7 +404,7 @@ final class PaletteController: ObservableObject {
     private func currentCount() -> Int {
         switch mode {
         case .launcher:
-            return AppIndex.shared.ranked(matching: query).count
+            return launcher.visibleRows.count
         case .clipboard:
             return ClipboardStore.shared.visibleRows.count
         }
