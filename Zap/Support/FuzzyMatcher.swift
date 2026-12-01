@@ -150,7 +150,7 @@ enum FuzzyMatcher {
     private static func bestDistance(query: [Character], candidate: [Character], limit: Int) -> Int {
         // Preserve whole-name scoring when its distance is already acceptable.
         if candidate.count <= query.count + limit {
-            let direct = editDistance(query, candidate)
+            let direct = editDistance(query, candidate, limit: limit)
             if direct <= limit || candidate.count <= query.count { return direct }
         }
 
@@ -187,9 +187,10 @@ enum FuzzyMatcher {
     }
 
     /// Optimal string alignment: insert, delete, substitute, and adjacent transpose.
-    private static func editDistance(_ a: [Character], _ b: [Character]) -> Int {
+    private static func editDistance(_ a: [Character], _ b: [Character], limit: Int) -> Int {
         let n = a.count
         let m = b.count
+        guard abs(n - m) <= limit else { return limit + 1 }
         if n == 0 { return m }
         if m == 0 { return n }
         var previous = Array(0...m)
@@ -199,7 +200,12 @@ enum FuzzyMatcher {
             if i.isMultiple(of: 64), Task.isCancelled { return Int.max }
             current[0] = i
             let aIndex = i - 1
-            for j in 1...m {
+            // Every path within the edit budget stays this close to the diagonal.
+            let first = max(1, i - limit)
+            let last = min(m, i + limit)
+            if first > 1 { current[first - 1] = limit + 1 }
+            if last < m { current[last + 1] = limit + 1 }
+            for j in first...last {
                 let cost = a[aIndex] == b[j - 1] ? 0 : 1
                 var value = min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + cost)
                 if i > 1, j > 1, a[aIndex] == b[j - 2], a[aIndex - 1] == b[j - 1] {
@@ -207,8 +213,8 @@ enum FuzzyMatcher {
                 }
                 current[j] = value
             }
-            beforePrevious = previous
-            previous = current
+            swap(&beforePrevious, &previous)
+            swap(&previous, &current)
         }
         return previous[m]
     }

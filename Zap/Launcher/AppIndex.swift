@@ -116,10 +116,10 @@ final class AppIndex: ObservableObject {
     init() { icons.countLimit = 128 }
 
     func start() {
-        watchInstallLocations()
         scanInFlight = true
         isScanning = true
         initialLoad = Task {
+            watchers = await Task.detached(priority: .utility) { Self.watchInstallLocations() }.value
             let cached = await Task.detached(priority: .userInitiated) {
                 AppIndexStore.supportDirectory().flatMap(AppIndexStore.loadSnapshot)
             }.value
@@ -282,8 +282,8 @@ final class AppIndex: ObservableObject {
         refreshResults()
     }
 
-    private func watchInstallLocations() {
-        guard watchers.isEmpty else { return }
+    private nonisolated static func watchInstallLocations() -> [DispatchSourceFileSystemObject] {
+        var watchers: [DispatchSourceFileSystemObject] = []
         for root in AppScanner.rootURLs() {
             var isDirectory: ObjCBool = false
             guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory), isDirectory.boolValue else {
@@ -309,6 +309,7 @@ final class AppIndex: ObservableObject {
             source.resume()
             watchers.append(source)
         }
+        return watchers
     }
 
     private func updateEmptyRows() {
@@ -322,6 +323,7 @@ final class AppIndex: ObservableObject {
 
     private func remember(_ app: LaunchableApp) {
         var recent = UserDefaults.standard.stringArray(forKey: recentKey) ?? []
+        if recent.first == app.path { return }
         recent.removeAll { $0 == app.path }
         recent.insert(app.path, at: 0)
         if recent.count > 12 {

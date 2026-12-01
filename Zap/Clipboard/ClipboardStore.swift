@@ -30,7 +30,7 @@ final class ClipboardStore: ObservableObject {
     @Published private(set) var items: [ClipboardItem] = [] {
         didSet {
             cachedRanking = nil
-            searchTexts = Self.makeSearchCache()
+            retainSearchTexts(from: oldValue)
             if !searchQuery.isEmpty { startSearch() }
         }
     }
@@ -302,7 +302,29 @@ final class ClipboardStore: ObservableObject {
         return cache
     }
 
-    private var searchTexts = makeSearchCache()
+    private var searchTexts: NSCache<NSUUID, ClipboardSearchText>?
+
+    private func searchCache() -> NSCache<NSUUID, ClipboardSearchText> {
+        if let searchTexts { return searchTexts }
+        let cache = Self.makeSearchCache()
+        searchTexts = cache
+        return cache
+    }
+
+    private func retainSearchTexts(from previousItems: [ClipboardItem]) {
+        guard let previousCache = searchTexts else { return }
+        // In-flight searches may still write into their snapshot's cache.
+        // Give the new snapshot its own cache containing only unchanged text.
+        let previous = Dictionary(previousItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let next = Self.makeSearchCache()
+        for item in items {
+            let key = item.id as NSUUID
+            guard let cached = previousCache.object(forKey: key),
+                  let old = previous[item.id], old.kind == item.kind, old.text == item.text else { continue }
+            next.setObject(cached, forKey: key, cost: cached.text.utf8.count)
+        }
+        searchTexts = next
+    }
     private var searchQuery = ""
     private(set) var searchTask: Task<Void, Never>?
     private var searchVersion = 0
@@ -325,7 +347,7 @@ final class ClipboardStore: ObservableObject {
         searchVersion &+= 1
         guard !searchQuery.isEmpty else { searchTask = nil; return }
         let version = searchVersion
-        searchTask = Task.detached(priority: .userInitiated) { [weak self, items, searchQuery, searchTexts] in
+        searchTask = Task.detached(priority: .userInitiated) { [weak self, items, searchQuery, searchTexts = searchCache()] in
             let rows = Self.computeRanking(items, matching: searchQuery, cache: searchTexts)
             guard !Task.isCancelled else { return }
             await self?.publishSearch(rows, version: version)
@@ -341,18 +363,20 @@ final class ClipboardStore: ObservableObject {
     func ranked(matching query: String) -> [RankedClip] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         if let cachedRanking, cachedRanking.query == trimmed { return cachedRanking.rows }
-        let rows = Self.computeRanking(items, matching: trimmed, cache: searchTexts)
+        let rows: [RankedClip]
+        if trimmed.isEmpty {
+            rows = ClipboardHistory.sortedForDisplay(items).map {
+                RankedClip(item: $0, match: FuzzyMatch(score: 0, indices: []))
+            }
+        } else {
+            rows = Self.computeRanking(items, matching: trimmed, cache: searchCache())
+        }
         cachedRanking = (trimmed, rows)
         return rows
     }
 
     private nonisolated static func computeRanking(_ items: [ClipboardItem], matching trimmed: String,
                                                   cache: NSCache<NSUUID, ClipboardSearchText>) -> [RankedClip] {
-        if trimmed.isEmpty {
-            return ClipboardHistory.sortedForDisplay(items).map {
-                RankedClip(item: $0, match: FuzzyMatch(score: 0, indices: []))
-            }
-        }
         let query = FuzzyMatcher.PreparedQuery(trimmed)
         return items.compactMap { item in
             guard !Task.isCancelled else { return nil }

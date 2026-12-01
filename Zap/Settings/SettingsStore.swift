@@ -13,6 +13,10 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var launcherHotkey: HotkeyChord
     @Published private(set) var clipboardHotkey: HotkeyChord
     @Published private(set) var captureHotkey: HotkeyChord
+    @Published private(set) var translationHotkey: HotkeyChord?
+    @Published private(set) var translationWarning: String?
+    private let translationKey = "zap.hotkey.translationBeta"
+
     @Published private(set) var launcherWarning: String?
     @Published private(set) var clipboardWarning: String?
     @Published private(set) var captureWarning: String?
@@ -55,6 +59,9 @@ final class SettingsStore: ObservableObject {
         launcherHotkey = launcher
         clipboardHotkey = clipboard
         captureHotkey = capture
+        if #available(macOS 14.4, *) {
+            translationHotkey = Self.load(defaults, key: translationKey)
+        }
     }
 
     func addApplication(_ app: LaunchableApp) {
@@ -72,7 +79,7 @@ final class SettingsStore: ObservableObject {
 
     func setApplicationHotkey(_ chord: HotkeyChord, for id: String) {
         guard let index = appShortcuts.firstIndex(where: { $0.id == id }) else { return }
-        if [launcherHotkey, clipboardHotkey, captureHotkey].contains(chord) ||
+        if translationHotkey == chord || [launcherHotkey, clipboardHotkey, captureHotkey].contains(chord) ||
             appShortcuts.contains(where: { $0.id != id && $0.chord == chord }) {
             appWarnings[id] = L10n.hotkeyConflict
             return
@@ -216,6 +223,26 @@ final class SettingsStore: ObservableObject {
         save()
     }
 
+    func setTranslationHotkey(_ chord: HotkeyChord?) {
+        if let chord, [launcherHotkey, clipboardHotkey, captureHotkey].contains(chord) ||
+            appShortcuts.contains(where: { $0.chord == chord }) {
+            translationWarning = L10n.hotkeyConflict
+            return
+        }
+        guard HotkeyManager.shared.replaceTranslation(chord, previous: translationHotkey) else {
+            translationWarning = L10n.hotkeyRejected
+            return
+        }
+        translationHotkey = chord
+        translationWarning = nil
+        if let chord { save(chord, key: translationKey) }
+        else { defaults.removeObject(forKey: translationKey) }
+    }
+
+    func noteTranslationRegistration(ok: Bool) {
+        translationWarning = registrationWarning(ok: ok, current: translationWarning)
+    }
+
     func restoreDefaultHotkeys() {
         let assignedChords = Set(appShortcuts.compactMap(\.chord))
         if !assignedChords.isDisjoint(with: [.launcherDefault, .clipboardDefault, .captureDefault]) {
@@ -224,16 +251,19 @@ final class SettingsStore: ObservableObject {
             if assignedChords.contains(.captureDefault) { captureWarning = L10n.hotkeyConflict }
             return
         }
+        HotkeyManager.shared.replaceTranslation(nil, previous: translationHotkey)
         guard HotkeyManager.shared.commit(
             launcher: .launcherDefault,
             clipboard: .clipboardDefault,
             capture: .captureDefault
         ) else {
+            noteTranslationRegistration(ok: HotkeyManager.shared.replaceTranslation(translationHotkey, previous: nil))
             launcherWarning = L10n.hotkeyRejected
             clipboardWarning = L10n.hotkeyRejected
             captureWarning = L10n.hotkeyRejected
             return
         }
+        setTranslationHotkey(nil)
         launcherHotkey = .launcherDefault
         clipboardHotkey = .clipboardDefault
         captureHotkey = .captureDefault
@@ -251,7 +281,7 @@ final class SettingsStore: ObservableObject {
     }
 
     private func conflicts(_ chord: HotkeyChord, with others: HotkeyChord...) -> Bool {
-        others.contains(chord) || appShortcuts.contains { $0.chord == chord }
+        translationHotkey == chord || others.contains(chord) || appShortcuts.contains { $0.chord == chord }
     }
 
     private func registrationWarning(ok: Bool, current: String?) -> String? {

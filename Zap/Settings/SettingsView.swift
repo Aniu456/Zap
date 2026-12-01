@@ -79,6 +79,15 @@ struct SettingsView: View {
                     chord: settings.captureHotkey,
                     warning: settings.captureWarning
                 ) { settings.setCaptureHotkey($0) }
+                if #available(macOS 14.4, *) {
+                    HStack {
+                        HotkeyRow(title: L10n.appleTranslate, chord: settings.translationHotkey,
+                                  warning: settings.translationWarning) { settings.setTranslationHotkey($0) }
+                        if settings.translationHotkey != nil {
+                            Button("清除") { settings.setTranslationHotkey(nil) }
+                        }
+                    }
+                }
                 Text(L10n.hotkeyHelp)
                     .font(.caption)
                     .foregroundStyle(.secondary)

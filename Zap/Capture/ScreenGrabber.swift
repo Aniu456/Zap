@@ -89,23 +89,31 @@ enum ScreenGrabber {
         if !remaining.isEmpty {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             try Task.checkCancellation()
-            for screen in remaining {
-                try Task.checkCancellation()
-                guard let display = content.displays.first(where: { $0.displayID == screen.displayID }) else {
-                    throw CaptureError.displayUnavailable(screen.displayID)
+            let fallback = try await withThrowingTaskGroup(of: Shot.self) { group in
+                for screen in remaining {
+                    guard let display = content.displays.first(where: { $0.displayID == screen.displayID }) else {
+                        throw CaptureError.displayUnavailable(screen.displayID)
+                    }
+                    let filter = SCContentFilter(display: display, excludingWindows: [])
+                    let config = SCStreamConfiguration()
+                    config.width = screen.widthPx
+                    config.height = screen.heightPx
+                    config.showsCursor = false
+                    group.addTask {
+                        try Task.checkCancellation()
+                        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+                        try Task.checkCancellation()
+                        guard image.width == screen.widthPx, image.height == screen.heightPx else {
+                            throw CaptureError.invalidImageSize(screen.displayID)
+                        }
+                        return Shot(displayID: screen.displayID, frame: screen.frame, image: image)
+                    }
                 }
-                let filter = SCContentFilter(display: display, excludingWindows: [])
-                let config = SCStreamConfiguration()
-                config.width = screen.widthPx
-                config.height = screen.heightPx
-                config.showsCursor = false
-                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                try Task.checkCancellation()
-                guard image.width == screen.widthPx, image.height == screen.heightPx else {
-                    throw CaptureError.invalidImageSize(screen.displayID)
-                }
-                shots.append(Shot(displayID: screen.displayID, frame: screen.frame, image: image))
+                var result: [Shot] = []
+                for try await shot in group { result.append(shot) }
+                return result
             }
+            shots.append(contentsOf: fallback)
         }
         try Task.checkCancellation()
         guard screenLayout() == screens else { throw CaptureError.displayLayoutChanged }

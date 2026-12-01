@@ -28,6 +28,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(shortcutItem(L10n.openLauncher, action: #selector(openLauncher), chord: SettingsStore.shared.launcherHotkey))
         menu.addItem(shortcutItem(L10n.openClipboard, action: #selector(openClipboard), chord: SettingsStore.shared.clipboardHotkey))
         menu.addItem(shortcutItem(L10n.openCapture, action: #selector(openCapture), chord: SettingsStore.shared.captureHotkey))
+        if #available(macOS 14.4, *) {
+            let translation = shortcutItem(L10n.appleTranslate, action: #selector(TranslationWindowController.show),
+                                           chord: SettingsStore.shared.translationHotkey)
+            translation.target = TranslationWindowController.shared
+            menu.addItem(translation)
+        }
         menu.addItem(.separator())
 
         ScreenRecordingPermission.shared.refresh()
@@ -68,9 +74,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.addItem(quit)
     }
 
-    private func shortcutItem(_ title: String, action: Selector, chord: HotkeyChord) -> NSMenuItem {
+    private func shortcutItem(_ title: String, action: Selector, chord: HotkeyChord?) -> NSMenuItem {
         let menuItem = NSMenuItem(title: title, action: action, keyEquivalent: "")
         menuItem.target = self
+        guard let chord else { return menuItem }
         let equivalent = chord.keyEquivalent
         if equivalent.isEmpty {
             menuItem.title = "\(title)    \(chord.displayString)"

@@ -12,12 +12,11 @@ final class CaptureController {
 
     private lazy var coordinator = CaptureCoordinator(
         prepare: {
-            PaletteController.shared.hide()
+            if PaletteController.shared.isPresented { PaletteController.shared.hide() }
             let permission = ScreenRecordingPermission.shared
             permission.refresh()
             if !permission.isTrusted {
                 permission.prompt()
-                permission.refresh()
             }
             guard permission.isTrusted else { throw StartupError.permissionDenied }
         },

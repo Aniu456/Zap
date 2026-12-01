@@ -43,13 +43,13 @@ final class PaletteController: ObservableObject {
     }
 
     private func closePreview() {
-        previewID = nil
-        editingClip = false
+        if previewID != nil { previewID = nil }
+        if editingClip { editingClip = false }
         clearSelection()
     }
 
     private func clearSelection() {
-        selectedClipIDs.removeAll()
+        if !selectedClipIDs.isEmpty { selectedClipIDs.removeAll() }
     }
 
     func selectAllClips() {
@@ -98,13 +98,15 @@ final class PaletteController: ObservableObject {
         pasteTask?.cancel()
         closePreview()
         ClipboardStore.shared.search("")
-        self.mode = mode
+        if self.mode != mode { self.mode = mode }
         let panel = ensurePanel()
         panel.searchField?.abortEditing()
         panel.searchField?.stringValue = ""
-        query = ""
-        selectedIndex = 0
-        if mode == .clipboard { updateVisibleClips(ClipboardStore.shared.visibleRows.map(\.id)) }
+        if !query.isEmpty { query = "" }
+        if selectedIndex != 0 { selectedIndex = 0 }
+        if mode == .clipboard, let first = ClipboardStore.shared.visibleRows.first {
+            previewID = first.id
+        }
         fieldToken &+= 1
         position(panel)
         isPresented = true
@@ -249,8 +251,8 @@ final class PaletteController: ObservableObject {
         guard ClipboardStore.shared.items.contains(where: { $0.id == item.id && $0.contentHash == item.contentHash }) else { return }
         selectedIndex = index
         editingClip = false
-        let ids = ClipboardStore.shared.visibleRows.map(\.id)
         if modifiers.contains(.shift) {
+            let ids = ClipboardStore.shared.visibleRows.map(\.id)
             // ⇧ and ⌘⇧ both select the contiguous run from the anchor; ⌘⇧ keeps what was already picked.
             let anchor = selectionAnchorID ?? previewID ?? item.id
             let run = ClipSelection.range(in: ids, from: anchor, to: item.id)
@@ -303,12 +305,13 @@ final class PaletteController: ObservableObject {
             editingClip = false
             self.previewID = nil
         }
-        let remaining = selectedClipIDs.filter(ids.contains)
+        let visible = selectedClipIDs.isEmpty ? [] : Set(ids)
+        let remaining = selectedClipIDs.filter(visible.contains)
         if remaining != selectedClipIDs { selectedClipIDs = remaining }
         if previewID == nil {
             previewID = remaining.last ?? (ids.isEmpty ? nil : ids[min(selectedIndex, ids.count - 1)])
         }
-        if let previewID, let index = ids.firstIndex(of: previewID) { selectedIndex = index }
+        if let previewID, let index = ids.firstIndex(of: previewID), selectedIndex != index { selectedIndex = index }
     }
 
     private func selectedClipboardItem() -> ClipboardItem? {
@@ -316,6 +319,18 @@ final class PaletteController: ObservableObject {
         let rows = ClipboardStore.shared.visibleRows
         guard !rows.isEmpty else { return nil }
         return rows[min(selectedIndex, rows.count - 1)].item
+    }
+
+    /// Activation is asynchronous. Paste as soon as the intended recipient is frontmost.
+    private func waitForPasteTarget(_ pid: pid_t) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .milliseconds(120))
+        while !Task.isCancelled {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == pid { return true }
+            guard clock.now < deadline else { return false }
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+        return false
     }
 
     /// Pastes into the previous app with a single ⌘V. Without Accessibility access the content
@@ -335,9 +350,8 @@ final class PaletteController: ObservableObject {
         }
         let startingCount = NSPasteboard.general.changeCount
         pasteTask = Task {
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled, NSPasteboard.general.changeCount == startingCount,
-                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            guard await waitForPasteTarget(pid), !Task.isCancelled,
+                  NSPasteboard.general.changeCount == startingCount else { return }
             guard await write(), !Task.isCancelled,
                   NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             _ = PasteService.simulateCommandV(pid: pid)
@@ -369,10 +383,9 @@ final class PaletteController: ObservableObject {
         }
         let steps = ClipboardItem.pasteSteps(selection)
         let board = NSPasteboard.general
+        let startingCount = board.changeCount
         pasteTask = Task {
-            let startingCount = board.changeCount
-            try? await Task.sleep(for: .milliseconds(120))
-            guard board.changeCount == startingCount else { return }
+            guard await waitForPasteTarget(pid), board.changeCount == startingCount else { return }
             for step in steps {
                 guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
                 var read = false
@@ -413,7 +426,9 @@ final class PaletteController: ObservableObject {
     /// Prepare the first layout while the menu bar app is idle, without ordering the panel on screen.
     func prepareForFirstOpen() {
         guard panel == nil else { return }
-        ensurePanel().contentView?.layoutSubtreeIfNeeded()
+        let panel = ensurePanel()
+        position(panel)
+        panel.contentView?.layoutSubtreeIfNeeded()
     }
 
     private func ensurePanel() -> PalettePanel {
@@ -441,7 +456,8 @@ final class PaletteController: ObservableObject {
         let size = panel.frame.size
         let x = visible.midX - size.width / 2
         let y = visible.maxY - size.height - min(120, visible.height * 0.14)
-        panel.setFrame(NSRect(x: x, y: y, width: size.width, height: size.height), display: false)
+        let origin = NSPoint(x: x, y: y)
+        if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
     }
 
     private func installKeyMonitor() {

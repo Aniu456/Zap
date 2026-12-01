@@ -57,7 +57,14 @@ enum ZapSwatch {
         muse(token, dark: appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua).nsColor
     }
 
+    private static let lightColors = makeColors(dark: false)
+    private static let darkColors = makeColors(dark: true)
+
     static func colors(dark: Bool) -> ZapColors {
+        dark ? darkColors : lightColors
+    }
+
+    private static func makeColors(dark: Bool) -> ZapColors {
         func color(_ token: ZapToken) -> Color { Color(nsColor: muse(token, dark: dark).nsColor) }
         return ZapColors(
             background: color(.background), primary: color(.primary), secondary: color(.secondary),

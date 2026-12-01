@@ -85,11 +85,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updaterController?.checkForUpdates(sender)
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) {
-        AccessibilityPermission.shared.refresh()
-        ScreenRecordingPermission.shared.refresh()
-    }
-
     func applicationDidResignActive(_ notification: Notification) {
         PaletteController.shared.handleResign()
     }

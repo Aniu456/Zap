@@ -22,11 +22,13 @@ final class HotkeyManager {
     static let launcherID: UInt32 = 1
     static let clipboardID: UInt32 = 2
 
+    private static let translationID: UInt32 = 4
+
     private let signature: OSType = 0x5A617031 // 'Zap1'
     private var handler: EventHandlerRef?
     private var hotKeys: [UInt32: EventHotKeyRef] = [:]
     private var applications: [UInt32: LaunchableApp] = [:]
-    private var nextApplicationID: UInt32 = 4
+    private var nextApplicationID: UInt32 = 5
     private var started = false
     private var capturePress = CaptureHotkeyPressState()
 
@@ -67,6 +69,9 @@ final class HotkeyManager {
                 let ok = replaceApplicationHotkey(chord, for: shortcut)
                 SettingsStore.shared.noteApplicationRegistration(shortcut.id, ok: ok)
             }
+            if let chord = SettingsStore.shared.translationHotkey {
+                SettingsStore.shared.noteTranslationRegistration(ok: replaceTranslation(chord, previous: nil))
+            }
             SettingsStore.shared.noteRegistration(
                 launcherOK: result.launcher,
                 clipboardOK: result.clipboard,
@@ -76,9 +81,19 @@ final class HotkeyManager {
     }
 
     func replaceLauncher(_ chord: HotkeyChord, previous: HotkeyChord) -> Bool {
-        unregister(Self.launcherID)
-        if register(chord, id: Self.launcherID) { return true }
-        register(previous, id: Self.launcherID)
+        replace(chord, previous: previous, id: Self.launcherID)
+    }
+
+    @discardableResult
+    func replaceTranslation(_ chord: HotkeyChord?, previous: HotkeyChord?) -> Bool {
+        replace(chord, previous: previous, id: Self.translationID)
+    }
+
+    private func replace(_ chord: HotkeyChord?, previous: HotkeyChord?, id: UInt32) -> Bool {
+        unregister(id)
+        guard let chord else { return true }
+        if register(chord, id: id) { return true }
+        if let previous { register(previous, id: id) }
         return false
     }
 
@@ -177,6 +192,10 @@ final class HotkeyManager {
                 PaletteController.shared.toggle(.launcher)
             } else {
                 PaletteController.shared.toggle(.clipboard)
+            }
+        case translationID:
+            if #available(macOS 14.4, *), !CaptureController.shared.isActive {
+                TranslationWindowController.shared.show()
             }
         case CaptureFeature.hotkeyID:
             CaptureController.shared.toggle()
