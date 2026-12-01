@@ -195,7 +195,7 @@ final class HotkeyManager {
             }
         case translationID:
             if #available(macOS 14.4, *), !CaptureController.shared.isActive {
-                TranslationWindowController.shared.show()
+                TranslationWindowController.shared.translateSelection()
             }
         case CaptureFeature.hotkeyID:
             CaptureController.shared.toggle()

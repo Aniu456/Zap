@@ -54,7 +54,7 @@ enum L10n {
     static let screenRecordingPath = "系统设置 → 隐私与安全性 → 屏幕录制 → 打开「一闪」或 Zap"
     static let screenRecordingRestart = "如果刚刚打开了权限却仍截不到画面，退出并重新打开一闪。"
     static let accessibilityTitle = "辅助功能"
-    static let accessibilityBody = "把历史直接粘贴到当前应用，需要「辅助功能」权限。未授权时，选中一条记录仍会放回系统剪贴板，再用 ⌘V 粘贴即可。启动器不依赖这项权限。"
+    static let accessibilityBody = "自动粘贴和跨应用划词翻译需要「辅助功能」权限。只有按下翻译快捷键时，一闪才读取当前选区。未授权时，选中一条记录仍会放回系统剪贴板，再用 ⌘V 粘贴即可。启动器不依赖这项权限。"
     static let accessibilityBanner = "还没有辅助功能权限。选中后请按 ⌘V 粘贴。"
     static let accessibilityRestart = "如果刚刚打开了权限却仍不能自动粘贴，退出并重新打开一闪。"
     static let accessibilityPath = "系统设置 → 隐私与安全性 → 辅助功能 → 打开「一闪」或 Zap"

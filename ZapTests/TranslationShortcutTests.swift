@@ -2,6 +2,14 @@ import XCTest
 @testable import Zap
 
 final class TranslationShortcutTests: XCTestCase {
+    func testShortWordAndExplicitLanguagePreferences() {
+        XCTAssertEqual(TranslationLanguages.source(for: "apple", preference: ""), "en")
+        XCTAssertEqual(TranslationLanguages.source(for: "apple", preference: "de"), "de")
+        XCTAssertEqual(TranslationLanguages.target(for: "en", preference: ""), "zh-Hans")
+        XCTAssertEqual(TranslationLanguages.target(for: "zh-Hant", preference: ""), "en")
+        XCTAssertEqual(TranslationLanguages.target(for: "en", preference: "ja"), "ja")
+    }
+
     func testTranslationInputPreservesWhitespaceRules() {
         for text in ["", " ", "\t\r\n", "\u{00A0}\u{2028}", " 中 ", "👩🏽‍💻", "日\n", " ß"] {
             XCTAssertEqual(TranslationInput.hasContent(text),

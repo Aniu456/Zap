@@ -134,6 +134,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         quit.target = self
         appMenu.addItem(quit)
 
+        let editItem = main.addItem(withTitle: "编辑", action: nil, keyEquivalent: "")
+        let editMenu = NSMenu(title: "编辑")
+        editItem.submenu = editMenu
+        for (title, action, key) in [
+            ("剪切", #selector(NSText.cut(_:)), "x"),
+            ("复制", #selector(NSText.copy(_:)), "c"),
+            ("粘贴", #selector(NSText.paste(_:)), "v"),
+            ("全选", #selector(NSText.selectAll(_:)), "a")
+        ] {
+            editMenu.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
         NSApp.mainMenu = main
     }
 
