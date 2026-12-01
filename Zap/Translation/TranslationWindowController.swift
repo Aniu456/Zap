@@ -9,10 +9,14 @@ extension L10n {
     static let translationInput = "输入要翻译的文字，按 ↩ 翻译"
     static let translationHint = "按 ↩ 翻译"
     static let translationGrantAccess = "允许读取其他应用的选中文字…"
-    static let translationPair = "语言对"
-    static let translationPairHelp = "识别成其中一种语言时，译成另一种。"
-    static let translationChangePair = "更改语言对…"
-    static let translationDownload = "下载语言…"
+    static let translationChangePair = "更改语言对"
+    static let translationDownload = "下载"
+    static let translationSection = "翻译 Beta"
+    static let translationLanguageA = "语言 A"
+    static let translationLanguageB = "语言 B"
+    static let translationDownloaded = "已下载"
+    static let translationRestorePair = "恢复默认"
+    static let translationPairFooter = "自动识别输入语言，在两种语言之间双向翻译。"
     static let translationUndetected = "无法识别这段文字的语言。"
     static let translationWorking = "正在翻译…"
     static let translationPreparing = "正在准备语言…"
@@ -57,6 +61,9 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
     private var composerText = ""
     private var card: NSPopover?
     private var closingCard = false
+    /// Kept for the life of the process so the translation session is not rebuilt every popover.
+    private var cardHostStorage: NSViewController?
+    private var cardSizeObservation: NSKeyValueObservation?
 
     private enum Mode: Equatable {
         case idle
@@ -152,18 +159,24 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
     private func presentPopover(text: String, anchor: CGRect) {
         guard TranslationInput.hasContent(text) else { return }
         let pair = SettingsStore.shared.translationPair
-        switch TranslationLanguages.route(for: text, pair: pair) {
+        let route = TranslationLanguages.route(for: text, pair: pair)
+        if #available(macOS 15, *), !Self.useSystemPopover {
+            presentCard(text: text, route: route, pair: pair, anchor: anchor)
+            return
+        }
+        switch route {
         case .undetected:
             presentPrompt(.undetected(pair), near: anchor)
         case .outside(let detected):
             presentPrompt(.outside(detected: detected, pair: pair), near: anchor)
-        case .translate(let from, let to):
-            if #available(macOS 15, *) {
-                presentCard(text: text, from: from, to: to, anchor: anchor)
-            } else {
-                presentSystemTranslation(text: text, anchor: anchor)
-            }
+        case .translate:
+            presentSystemTranslation(text: text, anchor: anchor)
         }
+    }
+
+    /// Hidden. Defaults to false. Set `zap.translation.useSystemPopover` to use `.translationPresentation` on macOS 15+.
+    private static var useSystemPopover: Bool {
+        UserDefaults.standard.bool(forKey: "zap.translation.useSystemPopover")
     }
 
     /// macOS 14.4 has no TranslationSession, so this is the system popover.
@@ -191,9 +204,10 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
     }
 
     @available(macOS 15, *)
-    private func presentCard(text: String, from: String, to: String, anchor: CGRect) {
+    private func presentCard(text: String, route: TranslationRoute, pair: TranslationPair, anchor: CGRect) {
         closeCard()
         if PaletteController.shared.isPresented { PaletteController.shared.hide() }
+        TranslationEngine.shared.submit(text: text, route: route, pair: pair)
         let generation = UUID()
         self.generation = generation
         mode = .popover
@@ -213,18 +227,14 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
                 return
             }
             panel.makeKey()
-            self.showCard(text: text, from: from, to: to, relativeTo: positioning)
+            self.showCard(relativeTo: positioning)
             panel.ignoresMouseEvents = true
         }
     }
 
     @available(macOS 15, *)
-    private func showCard(text: String, from: String, to: String, relativeTo anchor: NSView) {
-        let content = NSHostingController(
-            rootView: TranslationResultView(text: text, from: from, to: to)
-                .environment(\.locale, Locale(identifier: "zh-Hans-SG"))
-        )
-        content.sizingOptions = .preferredContentSize
+    private func showCard(relativeTo anchor: NSView) {
+        let content = ensureCardHost()
         let popover = card ?? NSPopover()
         popover.contentViewController = content
         popover.behavior = .transient
@@ -234,10 +244,28 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
         content.view.layoutSubtreeIfNeeded()
         let fitted = content.view.fittingSize
         popover.contentSize = NSSize(
-            width: fitted.width >= 200 ? fitted.width : 300,
-            height: fitted.height >= 64 && fitted.height <= 420 ? fitted.height : 160
+            width: max(fitted.width, 300),
+            height: min(max(fitted.height, 80), 520)
         )
         popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    }
+
+    @available(macOS 15, *)
+    private func ensureCardHost() -> NSHostingController<TranslationResultView> {
+        if let existing = cardHostStorage as? NSHostingController<TranslationResultView> {
+            return existing
+        }
+        let content = NSHostingController(rootView: TranslationResultView())
+        content.sizingOptions = .preferredContentSize
+        cardSizeObservation = content.observe(\.preferredContentSize, options: [.new]) { [weak self] _, change in
+            let size = change.newValue ?? .zero
+            Task { @MainActor in
+                guard let self, size.width > 40, size.height > 40 else { return }
+                self.card?.contentSize = NSSize(width: max(size.width, 280), height: min(size.height, 520))
+            }
+        }
+        cardHostStorage = content
+        return content
     }
 
     private func closeCard() {
@@ -511,7 +539,7 @@ private enum TranslationPrompt {
         case .outside(let detected, let pair):
             return TranslationLanguages.outsideMessage(detected: detected, pair: pair)
         case .undetected(let pair):
-            return "\(L10n.translationUndetected)当前语言对是\(TranslationLanguages.pairTitle(pair))。"
+            return "\(L10n.translationUndetected)当前仅支持\(TranslationLanguages.displayName(of: pair.first))与\(TranslationLanguages.displayName(of: pair.second))互译"
         }
     }
 }

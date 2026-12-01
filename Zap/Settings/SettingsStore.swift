@@ -74,7 +74,17 @@ final class SettingsStore: ObservableObject {
         guard TranslationLanguages.languageCode(of: pair.first) != TranslationLanguages.languageCode(of: pair.second) else { return }
         guard pair != translationPair else { return }
         translationPair = pair
-        if let data = try? JSONEncoder().encode(pair) {
+        saveTranslationPair()
+    }
+
+    func restoreDefaultTranslationPair() {
+        guard translationPair != .default else { return }
+        translationPair = .default
+        saveTranslationPair()
+    }
+
+    private func saveTranslationPair() {
+        if let data = try? JSONEncoder().encode(translationPair) {
             defaults.set(data, forKey: translationPairKey)
         }
     }

@@ -68,7 +68,7 @@ enum TranslationLanguages {
     }
 
     static func outsideMessage(detected: String, pair: TranslationPair) -> String {
-        "检测到\(displayName(of: detected))，当前语言对是\(pairTitle(pair))"
+        "检测到\(displayName(of: detected))，当前仅支持\(displayName(of: pair.first))与\(displayName(of: pair.second))互译"
     }
 
     private struct Guess {

@@ -25,10 +25,10 @@ final class TranslationShortcutTests: XCTestCase {
             TranslationLanguages.route(detected: "ko", pair: japanese),
             .translate(from: "ko", to: "ja")
         )
-        let message = TranslationLanguages.outsideMessage(detected: "ru", pair: pair)
-        XCTAssertTrue(message.hasPrefix("检测到"))
-        XCTAssertTrue(message.contains("⇄"))
-        XCTAssertTrue(message.contains(TranslationLanguages.displayName(of: "ru")))
+        XCTAssertEqual(
+            TranslationLanguages.outsideMessage(detected: "ru", pair: pair),
+            "检测到\(TranslationLanguages.displayName(of: "ru"))，当前仅支持\(TranslationLanguages.displayName(of: pair.first))与\(TranslationLanguages.displayName(of: pair.second))互译"
+        )
     }
 
     func testShortLatinWordsStayOnTheEnglishSide() {
@@ -43,9 +43,13 @@ final class TranslationShortcutTests: XCTestCase {
     }
 
     func testConfidentForeignScriptStaysOutsideThePair() {
-        let route = TranslationLanguages.route(for: "Сегодня хорошая погода, мы идём гулять.", pair: .default)
-        guard case .outside = route else {
-            return XCTFail("expected Russian to fall outside the pair, got \(route)")
+        let russian = TranslationLanguages.route(for: "Сегодня хорошая погода, мы идём гулять.", pair: .default)
+        guard case .outside = russian else {
+            return XCTFail("expected Russian to fall outside the pair, got \(russian)")
+        }
+        let french = TranslationLanguages.route(for: "Bonjour, comment allez-vous aujourd'hui?", pair: .default)
+        guard case .outside = french else {
+            return XCTFail("expected French to fall outside the pair, got \(french)")
         }
     }
 
@@ -77,6 +81,9 @@ final class TranslationShortcutTests: XCTestCase {
         store.setTranslationPair(second: "ja")
         XCTAssertEqual(store.translationPair.second, "en")
         XCTAssertEqual(SettingsStore(defaults: defaults) { _, _ in true }.translationPair.first, "ja")
+        store.restoreDefaultTranslationPair()
+        XCTAssertEqual(store.translationPair, .default)
+        XCTAssertEqual(SettingsStore(defaults: defaults) { _, _ in true }.translationPair, .default)
     }
 
     func testTranslationInputPreservesWhitespaceRules() {

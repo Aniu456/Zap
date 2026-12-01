@@ -88,9 +88,6 @@ struct SettingsView: View {
                             Button("清除") { settings.setTranslationHotkey(nil) }
                         }
                     }
-                    if #available(macOS 15, *) {
-                        TranslationPairSettings()
-                    }
                 }
                 Text(L10n.hotkeyHelp)
                     .font(.caption)
@@ -103,6 +100,10 @@ struct SettingsView: View {
                 }
             } header: {
                 Text(L10n.hotkeys)
+            }
+
+            if #available(macOS 15, *) {
+                TranslationBetaSettings()
             }
 
             Section {
@@ -361,30 +362,38 @@ private final class HotkeyCapture: ObservableObject {
 }
 
 @available(macOS 15, *)
-private struct TranslationPairSettings: View {
+private struct TranslationBetaSettings: View {
     @ObservedObject private var settings = SettingsStore.shared
     @State private var languages: [String] = []
+    @State private var packs: [String: LanguageAvailability.Status] = [:]
+    @State private var downloadConfig: TranslationSession.Configuration?
+    @State private var preparing: String?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(L10n.translationPair)
-                Spacer(minLength: 8)
-                languagePicker("第一种语言", selection: first)
-                Text("⇄").foregroundStyle(.secondary)
-                languagePicker("第二种语言", selection: second)
-            }
-            Text(L10n.translationPairHelp)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        Section {
+            languageRow(L10n.translationLanguageA, selection: first, other: settings.translationPair.second)
+            languageRow(L10n.translationLanguageB, selection: second, other: settings.translationPair.first)
+            Button(L10n.translationRestorePair) { settings.restoreDefaultTranslationPair() }
+                .task { await loadLanguages() }
+                .task(id: pairKey) { await refreshStatus() }
+                .translationTask(downloadConfig) { session in
+                    do {
+                        try await session.prepareTranslation()
+                    } catch {
+                        // The system sheet was cancelled, or the languages cannot be fetched.
+                    }
+                    preparing = nil
+                    await refreshStatus()
+                }
+        } header: {
+            Text(L10n.translationSection)
+        } footer: {
+            Text(L10n.translationPairFooter)
         }
-        .task {
-            let names = await LanguageAvailability().supportedLanguages.map(\.minimalIdentifier)
-            languages = names.sorted {
-                TranslationLanguages.displayName(of: $0).localizedStandardCompare(TranslationLanguages.displayName(of: $1))
-                    == .orderedAscending
-            }
-        }
+    }
+
+    private var pairKey: String {
+        settings.translationPair.first + "\n" + settings.translationPair.second
     }
 
     private var first: Binding<String> {
@@ -395,15 +404,26 @@ private struct TranslationPairSettings: View {
         Binding(get: { settings.translationPair.second }, set: { settings.setTranslationPair(second: $0) })
     }
 
-    private func languagePicker(_ label: String, selection: Binding<String>) -> some View {
-        Picker(label, selection: selection) {
-            ForEach(choices(ensuring: selection.wrappedValue), id: \.self) { id in
-                Text(TranslationLanguages.displayName(of: id)).tag(id)
+    private func languageRow(_ title: String, selection: Binding<String>, other: String) -> some View {
+        HStack {
+            Picker(title, selection: selection) {
+                ForEach(choices(ensuring: selection.wrappedValue), id: \.self) { id in
+                    Text(TranslationLanguages.displayName(of: id)).tag(id)
+                }
             }
+            status(for: selection.wrappedValue, other: other)
         }
-        .labelsHidden()
-        .accessibilityLabel(label)
-        .frame(width: 148)
+    }
+
+    @ViewBuilder
+    private func status(for id: String, other: String) -> some View {
+        if packs[id] == .installed {
+            Text(L10n.translationDownloaded)
+                .foregroundStyle(.secondary)
+        } else if packs[id] == .supported {
+            Button(L10n.translationDownload) { startDownload(from: id, to: other) }
+                .disabled(preparing == id)
+        }
     }
 
     private func choices(ensuring selected: String) -> [String] {
@@ -415,5 +435,33 @@ private struct TranslationPairSettings: View {
             TranslationLanguages.displayName(of: $0).localizedStandardCompare(TranslationLanguages.displayName(of: $1))
                 == .orderedAscending
         }
+    }
+
+    private func loadLanguages() async {
+        let names = await LanguageAvailability().supportedLanguages.map(\.minimalIdentifier)
+        languages = names
+    }
+
+    private func refreshStatus() async {
+        let first = settings.translationPair.first
+        let second = settings.translationPair.second
+        async let forward = LanguageAvailability().status(
+            from: Locale.Language(identifier: first),
+            to: Locale.Language(identifier: second)
+        )
+        async let backward = LanguageAvailability().status(
+            from: Locale.Language(identifier: second),
+            to: Locale.Language(identifier: first)
+        )
+        packs[first] = await forward
+        packs[second] = await backward
+    }
+
+    private func startDownload(from: String, to: String) {
+        preparing = from
+        downloadConfig = TranslationSession.Configuration(
+            source: Locale.Language(identifier: from),
+            target: Locale.Language(identifier: to)
+        )
     }
 }
