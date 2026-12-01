@@ -19,8 +19,7 @@ enum TranslationRoute: Equatable {
 /// Direction for one piece of text.
 /// In-pair text is recognized with the recognizer limited to that pair, so a short
 /// English word is not reported as some other Latin language. A language outside the
-/// pair is reported only when the unconstrained guess is confident and the
-/// pair-limited guess is not.
+/// pair is reported only when the unconstrained guess is confident.
 enum TranslationLanguages {
     static func languageCode(of identifier: String) -> String {
         Locale.Language(identifier: identifier).languageCode?.identifier ?? identifier
@@ -34,13 +33,14 @@ enum TranslationLanguages {
     static func route(for text: String, pair: TranslationPair) -> TranslationRoute {
         let sample = String(text.prefix(512))
         guard TranslationInput.hasContent(sample) else { return .undetected }
+        // Asking for one hypothesis makes its probability 1, so confidence would be useless.
         let open = hypothesis(in: sample, constrainedTo: nil)
-        let limited = hypothesis(in: sample, constrainedTo: [pair.first, pair.second])
-        if let open, case .outside = route(detected: open.language, pair: pair),
-           open.confidence >= 0.8, (limited?.confidence ?? 0) < 0.5 {
+        if let open, case .outside = route(detected: open.language, pair: pair), open.confidence >= 0.8 {
             return .outside(detected: open.language)
         }
-        guard let limited else { return .undetected }
+        guard let limited = hypothesis(in: sample, constrainedTo: [pair.first, pair.second]) else {
+            return .undetected
+        }
         return route(detected: limited.language, pair: pair)
     }
 
@@ -83,7 +83,7 @@ enum TranslationLanguages {
             recognizer.languageConstraints = identifiers.map { NLLanguage(rawValue: $0) }
         }
         recognizer.processString(text)
-        if let best = recognizer.languageHypotheses(withMaximum: 1).max(by: { $0.value < $1.value }) {
+        if let best = recognizer.languageHypotheses(withMaximum: 8).max(by: { $0.value < $1.value }) {
             return Guess(language: best.key.rawValue, confidence: best.value)
         }
         guard let language = recognizer.dominantLanguage else { return nil }

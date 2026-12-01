@@ -100,11 +100,12 @@ final class TranslationEngine: ObservableObject {
     private func arm() {
         let key = source + "\n" + target
         translateTicket = request
-        if let existing = configurations[key] {
+        if var existing = configurations[key] {
             let switching = activeKey != key
+            if !switching { existing.invalidate() }
+            configurations[key] = existing
             activeKey = key
             configuration = existing
-            if !switching { existing.invalidate() }
         } else {
             let created = TranslationSession.Configuration(
                 source: Locale.Language(identifier: source),
