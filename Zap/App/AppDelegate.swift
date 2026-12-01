@@ -87,6 +87,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         PaletteController.shared.handleResign()
+        if #available(macOS 14.4, *) {
+            TranslationWindowController.shared.dismiss()
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

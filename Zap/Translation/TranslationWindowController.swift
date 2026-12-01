@@ -1,86 +1,14 @@
 import AppKit
-import AVFoundation
-import NaturalLanguage
+import Carbon
+import Combine
 import SwiftUI
 import Translation
 
 extension L10n {
     static let appleTranslate = "Apple 翻译（Beta）"
     static let translationInput = "输入或粘贴要翻译的文本"
-    static let languageSettings = "打开「语言与地区」"
-    static let languageGuide = "离线翻译前，请在「系统设置 → 通用 → 语言与地区 → 翻译语言」下载两种语言。要始终在本机翻译，请开启「设备端模式」。"
-    static let translate = "翻译 ⌘↩"
-}
-
-@available(macOS 14.4, *)
-@MainActor
-final class TranslationWindowController: NSObject, NSWindowDelegate {
-    static let shared = TranslationWindowController()
-    private var panel: NSPanel?
-    private var host: NSHostingController<TranslationEditorSession>?
-
-    private var selectionTask: Task<Void, Never>?
-
-    func translateSelection() {
-        selectionTask?.cancel()
-        guard let app = NSWorkspace.shared.frontmostApplication,
-              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else { show(); return }
-        let pid = app.processIdentifier
-        selectionTask = Task {
-            let selected = await Task.detached(priority: .userInitiated) {
-                SelectedTextReader.selection(in: pid)
-            }.value
-            guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
-            present(selected: selected, attemptedSelection: true)
-        }
-    }
-
-    @objc func show() {
-        selectionTask?.cancel()
-        present(selected: nil, attemptedSelection: false)
-    }
-
-    private func present(selected: String?, attemptedSelection: Bool) {
-        if PaletteController.shared.isPresented { PaletteController.shared.hide() }
-        NSApp.activate()
-        if let panel {
-            if selected != nil || (attemptedSelection && !panel.isVisible) {
-                host?.rootView = TranslationEditorSession(selected: selected, attemptedSelection: attemptedSelection)
-            }
-            panel.makeKeyAndOrderFront(nil)
-            return
-        }
-        let host = NSHostingController(rootView: TranslationEditorSession(selected: selected, attemptedSelection: attemptedSelection))
-        self.host = host
-        let panel = NSPanel(contentViewController: host)
-        panel.title = L10n.appleTranslate
-        panel.styleMask = [.titled, .closable, .utilityWindow]
-        panel.level = .floating
-        panel.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
-        panel.isReleasedWhenClosed = false
-        panel.delegate = self
-        self.panel = panel
-        panel.center()
-        panel.makeKeyAndOrderFront(nil)
-    }
-
-    func windowWillClose(_ notification: Notification) {
-        selectionTask?.cancel()
-        host?.rootView = TranslationEditorSession()
-    }
-}
-
-// Give each opening its own editor, undo stack and system popover.
-@available(macOS 14.4, *)
-private struct TranslationEditorSession: View {
-    private let id = UUID()
-
-    var selected: String? = nil
-    var attemptedSelection = false
-
-    var body: some View {
-        TranslationInputView(selected: selected, attemptedSelection: attemptedSelection).id(id)
-    }
+    static let translationEmptySelection = "未读到选中文字，可在此输入或粘贴。"
+    static let translationGrantAccess = "允许读取其他应用的选中文字…"
 }
 
 enum TranslationInput {
@@ -92,93 +20,515 @@ enum TranslationInput {
     }
 }
 
+/// One reused borderless panel.
+/// Selected text shows Apple's translation popover on the selection, or on the pointer when
+/// the selection has no bounds. With nothing selected, a single field commits into that same popover.
 @available(macOS 14.4, *)
-private struct TranslationInputView: View {
-    @State private var text = ""
-    @State private var submittedText = ""
-    @State private var isPresented = false
-    @State private var voice: AVSpeechSynthesizer?
-    @FocusState private var editing: Bool
-    @ObservedObject private var access = AccessibilityPermission.shared
-    let selected: String?
-    let attemptedSelection: Bool
+@MainActor
+final class TranslationWindowController: NSObject, ObservableObject {
+    static let shared = TranslationWindowController()
 
-    init(selected: String?, attemptedSelection: Bool) {
-        self.selected = selected
-        self.attemptedSelection = attemptedSelection
-        _text = State(initialValue: selected ?? "")
-        _submittedText = State(initialValue: selected ?? "")
+    @Published fileprivate private(set) var focusToken = 0
+    @Published fileprivate private(set) var anchorToken = 0
+
+    private var panel: TranslationPanel?
+    private var chrome: NSView?
+    private var host: ClearHostingView<TranslationSessionView>?
+    private var selectionTask: Task<Void, Never>?
+    private var keyMonitor: Any?
+    private var globalClickMonitor: Any?
+    private var localClickMonitor: Any?
+    private var generation = UUID()
+    private var mode: Mode = .idle
+    private var presented = false
+    private var composerText = ""
+
+    private enum Mode {
+        case idle
+        case compose
+        case popover
     }
 
-    private var editor: some View {
-        TextEditor(text: $text)
-            .font(.body)
-            .focused($editing)
-            .accessibilityLabel(L10n.translationInput)
-            .border(.secondary.opacity(0.3))
+    func translateSelection() {
+        selectionTask?.cancel()
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.processIdentifier != ProcessInfo.processInfo.processIdentifier else {
+            show()
+            return
+        }
+        let pid = app.processIdentifier
+        let mouse = NSEvent.mouseLocation
+        selectionTask = Task { [weak self] in
+            let snapshot = await Task.detached(priority: .userInitiated) {
+                SelectedTextReader.selection(in: pid)
+            }.value
+            guard let self, !Task.isCancelled,
+                  NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            if let snapshot {
+                self.presentPopover(text: snapshot.text, anchor: self.anchorRect(for: snapshot.axBounds, mouse: mouse))
+            } else {
+                self.presentComposer(attemptedSelection: true, mouse: mouse)
+            }
+        }
     }
+
+    @objc func show() {
+        selectionTask?.cancel()
+        presentComposer(attemptedSelection: false, mouse: NSEvent.mouseLocation)
+    }
+
+    /// Hides the panel without activating another app. Used when Zap resigns or another Zap surface opens.
+    func dismiss() {
+        hide(returnFocus: false)
+    }
+
+    fileprivate func dismissFromKeyboard() {
+        hide(returnFocus: true)
+    }
+
+    fileprivate func dismissForAccessibilityPrompt() {
+        hide(returnFocus: false)
+        AccessibilityPermission.shared.requestAccess()
+    }
+
+    fileprivate func shouldPresentPopover(_ generation: UUID, after ticket: Int) -> Bool {
+        guard presented, generation == self.generation, anchorToken == ticket else { return false }
+        if case .popover = mode { return true }
+        return false
+    }
+
+    fileprivate func popoverDidDismiss(_ generation: UUID) {
+        guard presented, generation == self.generation, case .popover = mode else { return }
+        hide(returnFocus: true)
+    }
+
+    fileprivate func noteComposerText(_ value: String, generation: UUID) {
+        guard generation == self.generation, case .compose = mode else { return }
+        composerText = value
+    }
+
+    private func presentComposer(attemptedSelection: Bool, mouse: CGPoint) {
+        if PaletteController.shared.isPresented { PaletteController.shared.hide() }
+        let generation = UUID()
+        self.generation = generation
+        mode = .compose
+        let panel = ensurePanel()
+        panel.ignoresMouseEvents = false
+        panel.hasShadow = true
+        host?.rootView = TranslationSessionView(
+            kind: .compose(attemptedSelection: attemptedSelection, generation: generation),
+            generation: generation
+        )
+        composerText = ""
+        placeComposer(attemptedSelection: attemptedSelection, mouse: mouse)
+        reveal(panel, generation: generation) { [weak self] panel in
+            guard let self else { return }
+            self.adjustComposerHeight()
+            // makeKey on the same turn as installing the hosting view throws on newer AppKit.
+            panel.makeKey()
+            self.focusToken &+= 1
+        }
+    }
+
+    private func presentPopover(text: String, anchor: CGRect) {
+        guard TranslationInput.hasContent(text) else { return }
+        if PaletteController.shared.isPresented { PaletteController.shared.hide() }
+        let generation = UUID()
+        self.generation = generation
+        mode = .popover
+        let panel = ensurePanel()
+        panel.ignoresMouseEvents = false
+        panel.hasShadow = false
+        let ticket = anchorToken &+ 1
+        host?.rootView = TranslationSessionView(
+            kind: .popover(text: text, presentAfter: ticket),
+            generation: generation
+        )
+        apply(anchor)
+        reveal(panel, generation: generation) { [weak self] panel in
+            guard let self else { return }
+            // makeKey on the same turn as installing the hosting view throws on newer AppKit.
+            panel.makeKey()
+            panel.ignoresMouseEvents = true
+            self.anchorToken = ticket
+        }
+    }
+
+    private func reveal(_ panel: TranslationPanel, generation: UUID, then: @escaping (TranslationPanel) -> Void) {
+        presented = true
+        NSApp.activate()
+        panel.orderFrontRegardless()
+        installKeyMonitor()
+        // The click that opened the panel (menu item) is still in flight. Watch later clicks only.
+        DispatchQueue.main.async { [weak self, weak panel] in
+            guard let self, let panel, self.presented, self.generation == generation else { return }
+            self.installClickMonitors()
+            then(panel)
+        }
+    }
+
+    private func hide(returnFocus: Bool) {
+        let wasPresented = presented
+        selectionTask?.cancel()
+        presented = false
+        mode = .idle
+        generation = UUID()
+        composerText = ""
+        panel?.ignoresMouseEvents = false
+        removeMonitors()
+        host?.rootView = TranslationSessionView(kind: .idle, generation: generation)
+        panel?.orderOut(nil)
+        guard wasPresented, returnFocus else { return }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier,
+              let target = FrontmostTracker.shared.targetApp() else { return }
+        NSApp.yieldActivation(to: target)
+        _ = target.activate(from: .current, options: [])
+    }
+
+    private func ensurePanel() -> TranslationPanel {
+        if let panel { return panel }
+        let panel = TranslationPanel()
+        let chrome = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 44))
+        chrome.wantsLayer = true
+        chrome.layer?.backgroundColor = NSColor.clear.cgColor
+        let host = ClearHostingView(rootView: TranslationSessionView(kind: .idle, generation: generation))
+        host.sizingOptions = []
+        host.safeAreaRegions = []
+        host.frame = chrome.bounds
+        host.autoresizingMask = [.width, .height]
+        chrome.addSubview(host)
+        panel.contentView = chrome
+        self.chrome = chrome
+        self.host = host
+        self.panel = panel
+        return panel
+    }
+
+    private func placeComposer(attemptedSelection: Bool, mouse: CGPoint) {
+        guard let panel else { return }
+        let showsHint = attemptedSelection || !AccessibilityPermission.shared.isTrusted
+        let size = CGSize(width: 320, height: showsHint ? 72 : 44)
+        let visible = (NSScreen.screens.first { $0.visibleFrame.contains(mouse) } ?? NSScreen.main)?.visibleFrame
+            ?? CGRect(x: mouse.x - 160, y: mouse.y, width: 320, height: 80)
+        apply(TranslationAnchorGeometry.composerFrame(size: size, mouse: mouse, visible: visible))
+    }
+
+    private func adjustComposerHeight() {
+        guard case .compose = mode, let panel, let host else { return }
+        host.layoutSubtreeIfNeeded()
+        let fitted = host.sizeThatFits(CGSize(width: 320, height: 800))
+        guard fitted.height.isFinite, fitted.height >= 36, fitted.height <= 260 else { return }
+        let height = fitted.height.rounded()
+        guard abs(panel.frame.height - height) > 1 else { return }
+        var frame = panel.frame
+        frame.origin.y += frame.height - height
+        frame.size = CGSize(width: 320, height: height)
+        if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(frame) }) ?? NSScreen.main {
+            let visible = screen.visibleFrame.insetBy(dx: 4, dy: 4)
+            if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
+            if frame.minY < visible.minY { frame.origin.y = visible.minY }
+            if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
+            if frame.minX < visible.minX { frame.origin.x = visible.minX }
+        }
+        apply(frame)
+    }
+
+    private func composerAnchorRect() -> CGRect? {
+        guard let panel, panel.isVisible else { return nil }
+        let frame = panel.frame
+        return CGRect(x: frame.minX, y: frame.maxY - 4, width: max(frame.width, 2), height: 4)
+    }
+
+    private func commitComposer() {
+        guard case .compose = mode else { return }
+        let visible = composerPlainText()
+        let text = TranslationInput.hasContent(visible) ? visible : composerText
+        guard TranslationInput.hasContent(text) else {
+            NSSound.beep()
+            return
+        }
+        let anchor = composerAnchorRect() ?? anchorRect(for: nil, mouse: NSEvent.mouseLocation)
+        presentPopover(text: text, anchor: anchor)
+    }
+
+    private func anchorRect(for axBounds: CGRect?, mouse: CGPoint) -> CGRect {
+        let screens = NSScreen.screens
+        let selection = axBounds.flatMap { raw -> CGRect? in
+            let height = screens.first { $0.frame.origin == .zero }?.frame.height ?? 0
+            guard height > 0 else { return nil }
+            return TranslationAnchorGeometry.appKitRect(fromAX: raw, mainDisplayHeight: height)
+        }
+        return TranslationAnchorGeometry.anchorRect(selection: selection, mouse: mouse, visibleFrames: screens.map(\.visibleFrame))
+    }
+
+    private func apply(_ frame: CGRect) {
+        guard let panel else { return }
+        panel.setFrame(frame, display: false)
+        chrome?.layoutSubtreeIfNeeded()
+        host?.frame = chrome?.bounds ?? host?.frame ?? .zero
+    }
+
+    private func composerPlainText() -> String {
+        if let editor = panel?.firstResponder as? NSTextView { return editor.string }
+        if let field = panel?.firstResponder as? NSTextField {
+            return field.currentEditor()?.string ?? field.stringValue
+        }
+        return findText(in: panel?.contentView)?.string ?? ""
+    }
+
+    private func isComposing() -> Bool {
+        if let client = panel?.firstResponder as? any NSTextInputClient, client.hasMarkedText() { return true }
+        return findText(in: panel?.contentView)?.hasMarkedText() ?? false
+    }
+
+    private func findText(in view: NSView?) -> NSTextView? {
+        guard let view else { return nil }
+        if let text = view as? NSTextView, text.isEditable { return text }
+        for subview in view.subviews {
+            if let found = findText(in: subview) { return found }
+        }
+        return nil
+    }
+
+    private func handleKey(code: UInt16, modifierRaw: UInt, isRepeat: Bool) -> Bool {
+        guard presented, let panel else { return false }
+        let flags = NSEvent.ModifierFlags(rawValue: modifierRaw).intersection([.command, .option, .control, .shift])
+        let key = Int(code)
+        let isEscape = key == kVK_Escape && flags.isEmpty
+        let isCommit = key == kVK_Return || key == kVK_ANSI_KeypadEnter
+        guard isEscape || isCommit else { return false }
+        if isComposing() { return false }
+        if isEscape {
+            guard panel.isKeyWindow else { return false }
+            hide(returnFocus: true)
+            return true
+        }
+        guard panel.isKeyWindow, case .compose = mode else { return false }
+        if flags == .shift { return false }
+        if !flags.isEmpty { return false }
+        if isRepeat { return true }
+        commitComposer()
+        return true
+    }
+
+    private func dismissIfPointerOutside() {
+        // The system popover dismisses itself and reports that through isPresented.
+        // This monitor only covers the composer, so a click on the popover is not a dismiss.
+        guard presented, case .compose = mode else { return }
+        if ownsWindow(at: NSEvent.mouseLocation) { return }
+        hide(returnFocus: false)
+    }
+
+    private func ownsWindow(at point: NSPoint) -> Bool {
+        if NSApp.windows.contains(where: { $0.isVisible && $0.frame.insetBy(dx: -2, dy: -2).contains(point) }) {
+            return true
+        }
+        let number = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        return number != 0 && NSApp.window(withWindowNumber: number) != nil
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            let code = event.keyCode
+            let modifiers = event.modifierFlags.rawValue
+            let isRepeat = event.isARepeat
+            let consumed = MainActor.assumeIsolated {
+                TranslationWindowController.shared.handleKey(code: code, modifierRaw: modifiers, isRepeat: isRepeat)
+            }
+            return consumed ? nil : event
+        }
+    }
+
+    private func installClickMonitors() {
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if globalClickMonitor == nil {
+            globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { _ in
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        TranslationWindowController.shared.dismissIfPointerOutside()
+                    }
+                } else {
+                    Task { @MainActor in
+                        TranslationWindowController.shared.dismissIfPointerOutside()
+                    }
+                }
+            }
+        }
+        if localClickMonitor == nil {
+            localClickMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { event in
+                MainActor.assumeIsolated {
+                    TranslationWindowController.shared.dismissIfPointerOutside()
+                }
+                return event
+            }
+        }
+    }
+
+    private func removeMonitors() {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let globalClickMonitor {
+            NSEvent.removeMonitor(globalClickMonitor)
+            self.globalClickMonitor = nil
+        }
+        if let localClickMonitor {
+            NSEvent.removeMonitor(localClickMonitor)
+            self.localClickMonitor = nil
+        }
+    }
+}
+
+@available(macOS 14.4, *)
+private enum TranslationSessionKind {
+    case idle
+    case compose(attemptedSelection: Bool, generation: UUID)
+    case popover(text: String, presentAfter: Int)
+}
+
+@available(macOS 14.4, *)
+private struct TranslationSessionView: View {
+    let kind: TranslationSessionKind
+    let generation: UUID
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(L10n.translationInput)
-            if #available(macOS 15, *) {
-                editor.popover(isPresented: $isPresented) {
-                    TranslationResultView(text: submittedText)
-                }
-            } else {
-                editor.translationPresentation(isPresented: $isPresented, text: submittedText)
+        Group {
+            switch kind {
+            case .idle:
+                Color.clear.frame(width: 1, height: 1)
+            case .compose(let attemptedSelection, let generation):
+                TranslationComposer(attemptedSelection: attemptedSelection, generation: generation)
+            case .popover(let text, let presentAfter):
+                TranslationSystemPopover(text: text, generation: generation, presentAfter: presentAfter)
             }
-            HStack {
-                Button(L10n.paste) {
-                    if let value = NSPasteboard.general.string(forType: .string) {
-                        text = value
-                    } else {
-                        NSSound.beep()
-                    }
-                    editing = true
-                }
-                Button("朗读原文") {
-                    let speaker = voice ?? AVSpeechSynthesizer()
-                    voice = speaker
-                    speaker.stopSpeaking(at: .immediate)
-                    let utterance = AVSpeechUtterance(string: text)
-                    if let language = NLLanguageRecognizer.dominantLanguage(for: String(text.prefix(256))) {
-                        utterance.voice = AVSpeechSynthesisVoice(language: language.rawValue)
-                    }
-                    speaker.speak(utterance)
-                }
-                .disabled(!TranslationInput.hasContent(text))
-                Spacer()
-                Button(L10n.translate) {
-                    submittedText = text
-                    isPresented = true
-                }
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!TranslationInput.hasContent(text))
-            }
-            Text("⌘C 复制　⌘V 粘贴　⌘A 全选")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+        }
+        .id(generation)
+        .environment(\.locale, Locale(identifier: "zh-Hans-SG"))
+    }
+}
+
+@available(macOS 14.4, *)
+private struct TranslationComposer: View {
+    @ObservedObject private var controller = TranslationWindowController.shared
+    @ObservedObject private var access = AccessibilityPermission.shared
+    @FocusState private var editing: Bool
+    @State private var text = ""
+    let attemptedSelection: Bool
+    let generation: UUID
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TextField(L10n.translationInput, text: $text, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(.body)
+                .lineLimit(1...5)
+                .focused($editing)
+                .accessibilityLabel(L10n.translationInput)
+                .onChange(of: text) { _, value in controller.noteComposerText(value, generation: generation) }
             if !access.isTrusted {
-                Button("允许读取其他应用的选中文字…") { access.requestAccess() }
-            } else if attemptedSelection && selected == nil {
-                Text("未读到选中文字，可复制后按 ⌘V 粘贴。").font(.caption)
+                Button(L10n.translationGrantAccess) { controller.dismissForAccessibilityPrompt() }
+                    .buttonStyle(.plain)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if attemptedSelection {
+                Text(L10n.translationEmptySelection)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            Divider()
-            Text(L10n.languageGuide)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-            Link(L10n.languageSettings, destination: URL(string: "x-apple.systempreferences:com.apple.Localization-Settings.extension")!)
         }
-        .padding(14)
-        .frame(width: 360, height: 305)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(width: 320, alignment: .leading)
+        .fixedSize(horizontal: true, vertical: true)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
         .onAppear { editing = true }
-        .onDisappear { voice?.stopSpeaking(at: .immediate) }
-        .task {
-            guard selected != nil else { return }
-            await Task.yield()
-            if !Task.isCancelled { isPresented = true }
+        .onChange(of: controller.focusToken) { _, _ in editing = true }
+        .onExitCommand { controller.dismissFromKeyboard() }
+    }
+}
+
+@available(macOS 14.4, *)
+private struct TranslationSystemPopover: View {
+    @ObservedObject private var controller = TranslationWindowController.shared
+    let text: String
+    let generation: UUID
+    let presentAfter: Int
+    @State private var isPresented = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            Color.clear.frame(width: proxy.size.width, height: proxy.size.height)
         }
+        .translationPresentation(isPresented: $isPresented, text: text)
+        .task(id: controller.anchorToken) {
+            guard controller.shouldPresentPopover(generation, after: presentAfter) else { return }
+            await Task.yield()
+            guard !Task.isCancelled, controller.shouldPresentPopover(generation, after: presentAfter) else { return }
+            guard !isPresented else { return }
+            isPresented = true
+        }
+        .onChange(of: isPresented) { _, shown in
+            if !shown { controller.popoverDidDismiss(generation) }
+        }
+    }
+}
+
+@available(macOS 14.4, *)
+final class TranslationPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    override func cancelOperation(_ sender: Any?) {
+        TranslationWindowController.shared.dismissFromKeyboard()
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard let editor = firstResponder as? NSTextView, editor.isEditable,
+              !editor.hasMarkedText() else { return super.performKeyEquivalent(with: event) }
+        let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        switch (flags, key) {
+        case (.command, "a"): editor.selectAll(nil)
+        case (.command, "c"): editor.copy(nil)
+        case (.command, "x"): editor.cut(nil)
+        case (.command, "v"): editor.paste(nil)
+        case (.command, "z"): editor.undoManager?.undo()
+        case ([.command, .shift], "z"): editor.undoManager?.redo()
+        default: return super.performKeyEquivalent(with: event)
+        }
+        return true
+    }
+
+    init() {
+        super.init(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 44),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        isFloatingPanel = true
+        level = .popUpMenu
+        WindowSpaces.apply(to: self)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        hidesOnDeactivate = false
+        animationBehavior = .none
+        titleVisibility = .hidden
+        titlebarAppearsTransparent = true
+        isMovable = false
+        becomesKeyOnlyIfNeeded = false
+        isReleasedWhenClosed = false
+        isExcludedFromWindowsMenu = true
+        contentMinSize = NSSize(width: 1, height: 1)
+        minSize = NSSize(width: 1, height: 1)
+        identifier = NSUserInterfaceItemIdentifier("zap.translation")
     }
 }

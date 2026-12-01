@@ -10,6 +10,9 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func show() {
         PaletteController.shared.hide()
+        if #available(macOS 14.4, *) {
+            TranslationWindowController.shared.dismiss()
+        }
         NSApp.activate()
         let window = ensureWindow()
         window.center()

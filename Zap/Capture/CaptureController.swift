@@ -13,6 +13,9 @@ final class CaptureController {
     private lazy var coordinator = CaptureCoordinator(
         prepare: {
             if PaletteController.shared.isPresented { PaletteController.shared.hide() }
+            if #available(macOS 14.4, *) {
+                TranslationWindowController.shared.dismiss()
+            }
             let permission = ScreenRecordingPermission.shared
             permission.refresh()
             if !permission.isTrusted {

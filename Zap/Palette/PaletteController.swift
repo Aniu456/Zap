@@ -99,6 +99,9 @@ final class PaletteController: ObservableObject {
         closePreview()
         ClipboardStore.shared.search("")
         if self.mode != mode { self.mode = mode }
+        if #available(macOS 14.4, *) {
+            TranslationWindowController.shared.dismiss()
+        }
         let panel = ensurePanel()
         panel.searchField?.abortEditing()
         panel.searchField?.stringValue = ""
