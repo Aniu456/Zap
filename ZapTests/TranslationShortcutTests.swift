@@ -47,6 +47,7 @@ final class TranslationShortcutTests: XCTestCase {
         )
     }
 
+    @MainActor
     func testTranslationPairIsSavedAndWillNotUseOneLanguageTwice() throws {
         let domain = "ZapTests.Pair." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
