@@ -270,6 +270,9 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
 
     private func closeCard() {
         guard let card, card.isShown else { return }
+        if #available(macOS 15, *) {
+            TranslationEngine.shared.stopSpeech()
+        }
         closingCard = true
         card.close()
         closingCard = false
@@ -313,6 +316,9 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
         generation = UUID()
         composerText = ""
         panel?.ignoresMouseEvents = false
+        if #available(macOS 15, *) {
+            TranslationEngine.shared.stopSpeech()
+        }
         closeCard()
         removeMonitors()
         host?.rootView = TranslationSessionView(kind: .idle, generation: generation)

@@ -23,8 +23,33 @@ final class TranslationEngine: ObservableObject {
     private var translateTicket = 0
     private var prepare = false
     private var activeKey: String?
+    private let speech = AVSpeechSynthesizer()
+    private var speaking: SpeechRole?
+
+    enum SpeechRole {
+        case source
+        case target
+    }
+
+    func stopSpeech() {
+        speech.stopSpeaking(at: .immediate)
+        speaking = nil
+    }
+
+    func toggleSpeech(_ text: String, language: String, role: SpeechRole) {
+        if speaking == role, speech.isSpeaking {
+            stopSpeech()
+            return
+        }
+        stopSpeech()
+        speaking = role
+        let utterance = AVSpeechUtterance(string: text)
+        utterance.voice = AVSpeechSynthesisVoice(language: language)
+        speech.speak(utterance)
+    }
 
     func submit(text: String, route: TranslationRoute, pair: TranslationPair) {
+        stopSpeech()
         request += 1
         token += 1
         original = text
@@ -134,13 +159,6 @@ enum TranslationCardPhase: Equatable {
 @available(macOS 15, *)
 struct TranslationResultView: View {
     @ObservedObject private var engine = TranslationEngine.shared
-    @State private var voice: AVSpeechSynthesizer?
-    @State private var speaking: SpeechRole?
-
-    private enum SpeechRole {
-        case source
-        case target
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -153,8 +171,8 @@ struct TranslationResultView: View {
         .translationTask(engine.configuration) { session in
             await engine.perform(session)
         }
-        .onChange(of: engine.token) { _, _ in stopSpeech() }
-        .onDisappear { stopSpeech() }
+        .onChange(of: engine.token) { _, _ in engine.stopSpeech() }
+        .onDisappear { engine.stopSpeech() }
     }
 
     @ViewBuilder
@@ -262,9 +280,9 @@ struct TranslationResultView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func speakButton(_ text: String, language: String, role: SpeechRole) -> some View {
+    private func speakButton(_ text: String, language: String, role: TranslationEngine.SpeechRole) -> some View {
         Button {
-            toggleSpeech(text, language: language, role: role)
+            engine.toggleSpeech(text, language: language, role: role)
         } label: {
             Label("朗读", systemImage: "speaker.wave.2")
         }
@@ -272,26 +290,6 @@ struct TranslationResultView: View {
         .buttonStyle(.borderless)
         .controlSize(.small)
         .disabled(!TranslationInput.hasContent(text))
-    }
-
-    private func toggleSpeech(_ text: String, language: String, role: SpeechRole) {
-        let speaker = voice ?? AVSpeechSynthesizer()
-        voice = speaker
-        if speaking == role, speaker.isSpeaking {
-            speaker.stopSpeaking(at: .immediate)
-            speaking = nil
-            return
-        }
-        speaker.stopSpeaking(at: .immediate)
-        speaking = role
-        let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: language)
-        speaker.speak(utterance)
-    }
-
-    private func stopSpeech() {
-        voice?.stopSpeaking(at: .immediate)
-        speaking = nil
     }
 
     private func copy(_ value: String) {
