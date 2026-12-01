@@ -14,8 +14,14 @@ extension L10n {
     static let translationChangePair = "更改语言对…"
     static let translationDownload = "下载语言…"
     static let translationUndetected = "无法识别这段文字的语言。"
+    static let translationWorking = "正在翻译…"
+    static let translationPreparing = "正在准备语言…"
+    static let translationFailed = "无法翻译这段文字。"
     static func translationNeedsDownload(_ first: String, _ second: String) -> String {
         "需要下载\(first)和\(second)后才能翻译。"
+    }
+    static func translationUnsupported(_ first: String, _ second: String) -> String {
+        "系统不能在\(first)和\(second)之间翻译。"
     }
 }
 
@@ -28,12 +34,11 @@ enum TranslationInput {
     }
 }
 
-/// One reused borderless panel.
-/// A language in the configured pair opens Apple's translation popover on the selection
-/// (or the pointer). Anything else is a short prompt, not a second translation UI.
+/// One reused anchor panel. macOS 15+ shows a system popover whose content is translated
+/// with an explicit language pair. macOS 14.4 uses the system translation popover.
 @available(macOS 14.4, *)
 @MainActor
-final class TranslationWindowController: NSObject, ObservableObject {
+final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDelegate {
     static let shared = TranslationWindowController()
 
     @Published fileprivate private(set) var focusToken = 0
@@ -50,9 +55,8 @@ final class TranslationWindowController: NSObject, ObservableObject {
     private var mode: Mode = .idle
     private var presented = false
     private var composerText = ""
-    private var availabilityTask: Task<Void, Never>?
-    private var pendingText: String?
-    private var pendingAnchor: CGRect?
+    private var card: NSPopover?
+    private var closingCard = false
 
     private enum Mode: Equatable {
         case idle
@@ -114,13 +118,18 @@ final class TranslationWindowController: NSObject, ObservableObject {
         hide(returnFocus: true)
     }
 
+    func popoverDidClose(_ notification: Notification) {
+        guard !closingCard, presented else { return }
+        hide(returnFocus: true)
+    }
+
     fileprivate func noteComposerText(_ value: String, generation: UUID) {
         guard generation == self.generation, case .compose = mode else { return }
         composerText = value
     }
 
     private func presentComposer(mouse: CGPoint) {
-        availabilityTask?.cancel()
+        closeCard()
         if PaletteController.shared.isPresented { PaletteController.shared.hide() }
         let generation = UUID()
         self.generation = generation
@@ -142,7 +151,6 @@ final class TranslationWindowController: NSObject, ObservableObject {
 
     private func presentPopover(text: String, anchor: CGRect) {
         guard TranslationInput.hasContent(text) else { return }
-        availabilityTask?.cancel()
         let pair = SettingsStore.shared.translationPair
         switch TranslationLanguages.route(for: text, pair: pair) {
         case .undetected:
@@ -151,28 +159,16 @@ final class TranslationWindowController: NSObject, ObservableObject {
             presentPrompt(.outside(detected: detected, pair: pair), near: anchor)
         case .translate(let from, let to):
             if #available(macOS 15, *) {
-                let generation = UUID()
-                self.generation = generation
-                availabilityTask = Task { @MainActor in
-                    let status = await LanguageAvailability().status(
-                        from: Locale.Language(identifier: from),
-                        to: Locale.Language(identifier: to)
-                    )
-                    guard !Task.isCancelled, self.generation == generation else { return }
-                    if status == .supported {
-                        self.presentPrompt(.download(text: text, from: from, to: to), near: anchor)
-                    } else {
-                        self.presentSystemTranslation(text: text, anchor: anchor)
-                    }
-                }
+                presentCard(text: text, from: from, to: to, anchor: anchor)
             } else {
                 presentSystemTranslation(text: text, anchor: anchor)
             }
         }
     }
 
-    /// Apple's popover. It has no source or target parameter; language packs are checked above on macOS 15.
+    /// macOS 14.4 has no TranslationSession, so this is the system popover.
     private func presentSystemTranslation(text: String, anchor: CGRect) {
+        closeCard()
         if PaletteController.shared.isPresented { PaletteController.shared.hide() }
         let generation = UUID()
         self.generation = generation
@@ -194,12 +190,66 @@ final class TranslationWindowController: NSObject, ObservableObject {
         }
     }
 
-    private func presentPrompt(_ prompt: TranslationPrompt, near anchor: CGRect) {
+    @available(macOS 15, *)
+    private func presentCard(text: String, from: String, to: String, anchor: CGRect) {
+        closeCard()
         if PaletteController.shared.isPresented { PaletteController.shared.hide() }
-        if case .download(let text, _, _) = prompt {
-            pendingText = text
-            pendingAnchor = anchor
+        let generation = UUID()
+        self.generation = generation
+        mode = .popover
+        let panel = ensurePanel()
+        panel.ignoresMouseEvents = false
+        panel.hasShadow = false
+        host?.rootView = TranslationSessionView(kind: .idle, generation: generation)
+        apply(anchor)
+        reveal(panel, generation: generation) { [weak self] panel in
+            guard let self else { return }
+            let positioning: NSView
+            if let chrome = self.chrome {
+                positioning = chrome
+            } else if let host = self.host {
+                positioning = host
+            } else {
+                return
+            }
+            panel.makeKey()
+            self.showCard(text: text, from: from, to: to, relativeTo: positioning)
+            panel.ignoresMouseEvents = true
         }
+    }
+
+    @available(macOS 15, *)
+    private func showCard(text: String, from: String, to: String, relativeTo anchor: NSView) {
+        let content = NSHostingController(
+            rootView: TranslationResultView(text: text, from: from, to: to)
+                .environment(\.locale, Locale(identifier: "zh-Hans-SG"))
+        )
+        content.sizingOptions = .preferredContentSize
+        let popover = card ?? NSPopover()
+        popover.contentViewController = content
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+        card = popover
+        content.view.layoutSubtreeIfNeeded()
+        let fitted = content.view.fittingSize
+        popover.contentSize = NSSize(
+            width: fitted.width >= 200 ? fitted.width : 300,
+            height: fitted.height >= 64 && fitted.height <= 420 ? fitted.height : 160
+        )
+        popover.show(relativeTo: anchor.bounds, of: anchor, preferredEdge: .minY)
+    }
+
+    private func closeCard() {
+        guard let card, card.isShown else { return }
+        closingCard = true
+        card.close()
+        closingCard = false
+    }
+
+    private func presentPrompt(_ prompt: TranslationPrompt, near anchor: CGRect) {
+        closeCard()
+        if PaletteController.shared.isPresented { PaletteController.shared.hide() }
         let generation = UUID()
         self.generation = generation
         mode = .prompt
@@ -212,14 +262,6 @@ final class TranslationWindowController: NSObject, ObservableObject {
             self?.adjustFittedHeight()
             panel.makeKey()
         }
-    }
-
-    /// Called after the system download sheet succeeds, so the native popover can open.
-    fileprivate func continueAfterDownload() {
-        guard let text = pendingText, let anchor = pendingAnchor else { return }
-        pendingText = nil
-        pendingAnchor = nil
-        presentSystemTranslation(text: text, anchor: anchor)
     }
 
     private func reveal(_ panel: TranslationPanel, generation: UUID, then: @escaping (TranslationPanel) -> Void) {
@@ -238,14 +280,12 @@ final class TranslationWindowController: NSObject, ObservableObject {
     private func hide(returnFocus: Bool) {
         let wasPresented = presented
         selectionTask?.cancel()
-        availabilityTask?.cancel()
         presented = false
         mode = .idle
         generation = UUID()
         composerText = ""
-        pendingText = nil
-        pendingAnchor = nil
         panel?.ignoresMouseEvents = false
+        closeCard()
         removeMonitors()
         host?.rootView = TranslationSessionView(kind: .idle, generation: generation)
         panel?.orderOut(nil)
@@ -465,7 +505,6 @@ final class TranslationWindowController: NSObject, ObservableObject {
 private enum TranslationPrompt {
     case outside(detected: String, pair: TranslationPair)
     case undetected(TranslationPair)
-    case download(text: String, from: String, to: String)
 
     var message: String {
         switch self {
@@ -473,11 +512,6 @@ private enum TranslationPrompt {
             return TranslationLanguages.outsideMessage(detected: detected, pair: pair)
         case .undetected(let pair):
             return "\(L10n.translationUndetected)当前语言对是\(TranslationLanguages.pairTitle(pair))。"
-        case .download(_, let from, let to):
-            return L10n.translationNeedsDownload(
-                TranslationLanguages.displayName(of: from),
-                TranslationLanguages.displayName(of: to)
-            )
         }
     }
 }
@@ -595,51 +629,14 @@ private struct TranslationPromptView: View {
                 .font(.callout)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
-            switch prompt {
-            case .outside, .undetected:
-                Button(L10n.translationChangePair) {
-                    SettingsWindowController.shared.show()
-                }
-            case .download(_, let from, let to):
-                if #available(macOS 15, *) {
-                    TranslationDownloadButton(from: from, to: to)
-                }
+            Button(L10n.translationChangePair) {
+                SettingsWindowController.shared.show()
             }
         }
         .padding(14)
         .frame(width: 320, alignment: .leading)
         .fixedSize(horizontal: true, vertical: true)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-    }
-}
-
-@available(macOS 15, *)
-private struct TranslationDownloadButton: View {
-    let from: String
-    let to: String
-    @State private var preparing = false
-
-    var body: some View {
-        Button(L10n.translationDownload) { preparing = true }
-            .disabled(preparing)
-            .background {
-                if preparing {
-                    Color.clear.translationTask(
-                        source: Locale.Language(identifier: from),
-                        target: Locale.Language(identifier: to)
-                    ) { session in
-                        do {
-                            try await session.prepareTranslation()
-                            if !Task.isCancelled {
-                                TranslationWindowController.shared.continueAfterDownload()
-                            }
-                        } catch {
-                            if Task.isCancelled || error is CancellationError { return }
-                            preparing = false
-                        }
-                    }
-                }
-            }
     }
 }
 
