@@ -16,19 +16,32 @@ enum TranslationRoute: Equatable {
     case undetected
 }
 
-/// Direction for one piece of text. Detection is whatever `NLLanguageRecognizer` returns.
-/// A language matches a side of the pair when the system language code is the same.
+/// Direction for one piece of text.
+/// In-pair text is recognized with the recognizer limited to that pair, so a short
+/// English word is not reported as some other Latin language. A language outside the
+/// pair is reported only when the unconstrained guess is confident and the
+/// pair-limited guess is not.
 enum TranslationLanguages {
     static func languageCode(of identifier: String) -> String {
         Locale.Language(identifier: identifier).languageCode?.identifier ?? identifier
     }
 
     static func detectedIdentifier(for text: String) -> String? {
+        hypothesis(in: text, constrainedTo: nil)?.language
+    }
+
+    /// Recognizes `text` and picks a direction for `pair`.
+    static func route(for text: String, pair: TranslationPair) -> TranslationRoute {
         let sample = String(text.prefix(512))
-        guard TranslationInput.hasContent(sample) else { return nil }
-        let recognizer = NLLanguageRecognizer()
-        recognizer.processString(sample)
-        return recognizer.dominantLanguage?.rawValue
+        guard TranslationInput.hasContent(sample) else { return .undetected }
+        let open = hypothesis(in: sample, constrainedTo: nil)
+        let limited = hypothesis(in: sample, constrainedTo: [pair.first, pair.second])
+        if let open, case .outside = route(detected: open.language, pair: pair),
+           open.confidence >= 0.8, (limited?.confidence ?? 0) < 0.5 {
+            return .outside(detected: open.language)
+        }
+        guard let limited else { return .undetected }
+        return route(detected: limited.language, pair: pair)
     }
 
     static func route(detected identifier: String?, pair: TranslationPair) -> TranslationRoute {
@@ -56,5 +69,25 @@ enum TranslationLanguages {
 
     static func outsideMessage(detected: String, pair: TranslationPair) -> String {
         "检测到\(displayName(of: detected))，当前语言对是\(pairTitle(pair))"
+    }
+
+    private struct Guess {
+        var language: String
+        var confidence: Double
+    }
+
+    private static func hypothesis(in text: String, constrainedTo identifiers: [String]?) -> Guess? {
+        let recognizer = NLLanguageRecognizer()
+        let limiting = identifiers?.isEmpty == false
+        if limiting, let identifiers {
+            recognizer.languageConstraints = identifiers.map { NLLanguage(rawValue: $0) }
+        }
+        recognizer.processString(text)
+        if let best = recognizer.languageHypotheses(withMaximum: 1).max(by: { $0.value < $1.value }) {
+            return Guess(language: best.key.rawValue, confidence: best.value)
+        }
+        guard let language = recognizer.dominantLanguage else { return nil }
+        // No probabilities: an open guess is not confident, a constrained one still names a side.
+        return Guess(language: language.rawValue, confidence: limiting ? 1 : 0)
     }
 }

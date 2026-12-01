@@ -31,6 +31,24 @@ final class TranslationShortcutTests: XCTestCase {
         XCTAssertTrue(message.contains(TranslationLanguages.displayName(of: "ru")))
     }
 
+    func testShortLatinWordsStayOnTheEnglishSide() {
+        let pair = TranslationPair.default
+        for word in ["apple", "app", "container"] {
+            XCTAssertEqual(
+                TranslationLanguages.route(for: word, pair: pair),
+                .translate(from: "en", to: "zh-Hans"),
+                word
+            )
+        }
+    }
+
+    func testConfidentForeignScriptStaysOutsideThePair() {
+        let route = TranslationLanguages.route(for: "Сегодня хорошая погода, мы идём гулять.", pair: .default)
+        guard case .outside = route else {
+            return XCTFail("expected Russian to fall outside the pair, got \(route)")
+        }
+    }
+
     func testSystemDetectorAgreesWithTheDefaultPair() {
         let pair = TranslationPair.default
         let chinese = TranslationLanguages.detectedIdentifier(for: "今天天气很好，我们一起去公园散步。")
