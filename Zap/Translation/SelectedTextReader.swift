@@ -22,7 +22,7 @@ enum SelectedTextReader {
         let direct = attribute(kAXSelectedTextAttribute, of: element) as? String
         let range = attribute(kAXSelectedTextRangeAttribute, of: element)
         if let direct, TranslationInput.hasContent(direct) {
-            if let range, let rect = rect(kAXBoundsForRangeParameterizedAttribute, range: range, of: element) {
+            if let range, let rect = rect(kAXBoundsForRangeParameterizedAttribute as CFString, range: range, of: element) {
                 return Snapshot(text: direct, axBounds: rect)
             }
             // Web views often expose a rectangle only for a text-marker range.
@@ -37,8 +37,8 @@ enum SelectedTextReader {
            let text = string("AXStringForTextMarkerRange" as CFString, range: marker, of: element) {
             return Snapshot(text: text, axBounds: rect("AXBoundsForTextMarkerRange" as CFString, range: marker, of: element))
         }
-        if let range, let text = string(kAXStringForRangeParameterizedAttribute, range: range, of: element) {
-            return Snapshot(text: text, axBounds: rect(kAXBoundsForRangeParameterizedAttribute, range: range, of: element))
+        if let range, let text = string(kAXStringForRangeParameterizedAttribute as CFString, range: range, of: element) {
+            return Snapshot(text: text, axBounds: rect(kAXBoundsForRangeParameterizedAttribute as CFString, range: range, of: element))
         }
         return nil
     }

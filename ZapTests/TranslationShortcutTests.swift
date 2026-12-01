@@ -3,12 +3,61 @@ import XCTest
 @testable import Zap
 
 final class TranslationShortcutTests: XCTestCase {
-    func testShortWordAndExplicitLanguagePreferences() {
-        XCTAssertEqual(TranslationLanguages.source(for: "apple", preference: ""), "en")
-        XCTAssertEqual(TranslationLanguages.source(for: "apple", preference: "de"), "de")
-        XCTAssertEqual(TranslationLanguages.target(for: "en", preference: ""), "zh-Hans")
-        XCTAssertEqual(TranslationLanguages.target(for: "zh-Hant", preference: ""), "en")
-        XCTAssertEqual(TranslationLanguages.target(for: "en", preference: "ja"), "ja")
+    func testPairDirectionFollowsTheSystemLanguageCode() {
+        let pair = TranslationPair.default
+        XCTAssertEqual(
+            TranslationLanguages.route(detected: "zh-Hans", pair: pair),
+            .translate(from: "zh-Hans", to: "en")
+        )
+        XCTAssertEqual(
+            TranslationLanguages.route(detected: "zh", pair: pair),
+            .translate(from: "zh-Hans", to: "en")
+        )
+        XCTAssertEqual(
+            TranslationLanguages.route(detected: "en", pair: pair),
+            .translate(from: "en", to: "zh-Hans")
+        )
+        XCTAssertEqual(TranslationLanguages.route(detected: "ru", pair: pair), .outside(detected: "ru"))
+        XCTAssertEqual(TranslationLanguages.route(detected: nil, pair: pair), .undetected)
+        XCTAssertEqual(TranslationLanguages.route(detected: "", pair: pair), .undetected)
+        let japanese = TranslationPair(first: "ja", second: "ko")
+        XCTAssertEqual(
+            TranslationLanguages.route(detected: "ko", pair: japanese),
+            .translate(from: "ko", to: "ja")
+        )
+        let message = TranslationLanguages.outsideMessage(detected: "ru", pair: pair)
+        XCTAssertTrue(message.hasPrefix("检测到"))
+        XCTAssertTrue(message.contains("⇄"))
+        XCTAssertTrue(message.contains(TranslationLanguages.displayName(of: "ru")))
+    }
+
+    func testSystemDetectorAgreesWithTheDefaultPair() {
+        let pair = TranslationPair.default
+        let chinese = TranslationLanguages.detectedIdentifier(for: "今天天气很好，我们一起去公园散步。")
+        XCTAssertEqual(TranslationLanguages.languageCode(of: chinese ?? ""), "zh")
+        XCTAssertEqual(
+            TranslationLanguages.route(detected: chinese, pair: pair),
+            .translate(from: "zh-Hans", to: "en")
+        )
+        let english = TranslationLanguages.detectedIdentifier(for: "The weather is nice and we are going for a walk in the park.")
+        XCTAssertEqual(TranslationLanguages.languageCode(of: english ?? ""), "en")
+        XCTAssertEqual(
+            TranslationLanguages.route(detected: english, pair: pair),
+            .translate(from: "en", to: "zh-Hans")
+        )
+    }
+
+    func testTranslationPairIsSavedAndWillNotUseOneLanguageTwice() throws {
+        let domain = "ZapTests.Pair." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let store = SettingsStore(defaults: defaults) { _, _ in true }
+        XCTAssertEqual(store.translationPair, .default)
+        store.setTranslationPair(first: "ja")
+        XCTAssertEqual(store.translationPair, TranslationPair(first: "ja", second: "en"))
+        store.setTranslationPair(second: "ja")
+        XCTAssertEqual(store.translationPair.second, "en")
+        XCTAssertEqual(SettingsStore(defaults: defaults) { _, _ in true }.translationPair.first, "ja")
     }
 
     func testTranslationInputPreservesWhitespaceRules() {

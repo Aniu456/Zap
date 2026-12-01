@@ -15,7 +15,9 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var captureHotkey: HotkeyChord
     @Published private(set) var translationHotkey: HotkeyChord?
     @Published private(set) var translationWarning: String?
+    @Published private(set) var translationPair = TranslationPair.default
     private let translationKey = "zap.hotkey.translationBeta"
+    private let translationPairKey = "zap.translation.pair"
 
     @Published private(set) var launcherWarning: String?
     @Published private(set) var clipboardWarning: String?
@@ -62,6 +64,28 @@ final class SettingsStore: ObservableObject {
         if #available(macOS 14.4, *) {
             translationHotkey = Self.load(defaults, key: translationKey)
         }
+        translationPair = Self.loadPair(defaults)
+    }
+
+    func setTranslationPair(first: String? = nil, second: String? = nil) {
+        var pair = translationPair
+        if let first, !first.isEmpty { pair.first = first }
+        if let second, !second.isEmpty { pair.second = second }
+        guard TranslationLanguages.languageCode(of: pair.first) != TranslationLanguages.languageCode(of: pair.second) else { return }
+        guard pair != translationPair else { return }
+        translationPair = pair
+        if let data = try? JSONEncoder().encode(pair) {
+            defaults.set(data, forKey: translationPairKey)
+        }
+    }
+
+    private static func loadPair(_ defaults: UserDefaults) -> TranslationPair {
+        guard let data = defaults.data(forKey: "zap.translation.pair"),
+              let pair = try? JSONDecoder().decode(TranslationPair.self, from: data),
+              !pair.first.isEmpty, !pair.second.isEmpty,
+              TranslationLanguages.languageCode(of: pair.first) != TranslationLanguages.languageCode(of: pair.second)
+        else { return .default }
+        return pair
     }
 
     func addApplication(_ app: LaunchableApp) {

@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import SwiftUI
+import Translation
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
@@ -86,6 +87,9 @@ struct SettingsView: View {
                         if settings.translationHotkey != nil {
                             Button("清除") { settings.setTranslationHotkey(nil) }
                         }
+                    }
+                    if #available(macOS 15, *) {
+                        TranslationPairSettings()
                     }
                 }
                 Text(L10n.hotkeyHelp)
@@ -353,5 +357,63 @@ private final class HotkeyCapture: ObservableObject {
         stop()
         onCapture?(chord)
         return true
+    }
+}
+
+@available(macOS 15, *)
+private struct TranslationPairSettings: View {
+    @ObservedObject private var settings = SettingsStore.shared
+    @State private var languages: [String] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(L10n.translationPair)
+                Spacer(minLength: 8)
+                languagePicker("第一种语言", selection: first)
+                Text("⇄").foregroundStyle(.secondary)
+                languagePicker("第二种语言", selection: second)
+            }
+            Text(L10n.translationPairHelp)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+        .task {
+            let names = await LanguageAvailability().supportedLanguages.map(\.minimalIdentifier)
+            languages = names.sorted {
+                TranslationLanguages.displayName(of: $0).localizedStandardCompare(TranslationLanguages.displayName(of: $1))
+                    == .orderedAscending
+            }
+        }
+    }
+
+    private var first: Binding<String> {
+        Binding(get: { settings.translationPair.first }, set: { settings.setTranslationPair(first: $0) })
+    }
+
+    private var second: Binding<String> {
+        Binding(get: { settings.translationPair.second }, set: { settings.setTranslationPair(second: $0) })
+    }
+
+    private func languagePicker(_ label: String, selection: Binding<String>) -> some View {
+        Picker(label, selection: selection) {
+            ForEach(choices(ensuring: selection.wrappedValue), id: \.self) { id in
+                Text(TranslationLanguages.displayName(of: id)).tag(id)
+            }
+        }
+        .labelsHidden()
+        .accessibilityLabel(label)
+        .frame(width: 148)
+    }
+
+    private func choices(ensuring selected: String) -> [String] {
+        var ids = Set(languages)
+        ids.insert(selected)
+        ids.insert(settings.translationPair.first)
+        ids.insert(settings.translationPair.second)
+        return ids.sorted {
+            TranslationLanguages.displayName(of: $0).localizedStandardCompare(TranslationLanguages.displayName(of: $1))
+                == .orderedAscending
+        }
     }
 }
