@@ -64,18 +64,20 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         case editing
     }
 
-    init(shots: [ScreenGrabber.Shot], chooseSaveURL: ((String) -> URL?)? = nil,
+    init(shots: [ScreenGrabber.Shot], preparedWindows: CaptureWindowGroup? = nil,
+         chooseSaveURL: ((String) -> URL?)? = nil,
          onFinish: @escaping (Outcome?) -> Void) {
         self.shots = shots
+        self.windowGroup = preparedWindows
         self.onFinish = onFinish
         self.chooseSaveURL = chooseSaveURL ?? Self.presentSavePanel
     }
 
     func begin() {
-        guard !finished, windowGroup == nil else { return }
-        let group = CaptureWindowGroup(shots: shots, session: self)
+        guard !finished else { return }
+        let group = windowGroup ?? CaptureWindowGroup(displays: shots.map { ($0.displayID, $0.frame) })
         windowGroup = group
-        group.present { [weak self] event in self?.routeGlobal(event) }
+        group.present(session: self) { [weak self] event in self?.routeGlobal(event) }
     }
 
     func editPin(_ snapshot: PinSnapshot, in window: NSWindow) {
@@ -130,9 +132,9 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
             activeDisplay = displayID
             dragStart = point
             selection = CGRect(origin: point, size: .zero)
-            windows[displayID]?.makeKeyAndOrderFront(nil)
-            if let view = views[displayID] {
-                windows[displayID]?.makeFirstResponder(view)
+            if let view = views[displayID], let window = view.window {
+                if !window.isKeyWindow { window.makeKey() }
+                if window.firstResponder !== view { window.makeFirstResponder(view) }
             }
             redraw()
         case .editing:
@@ -391,7 +393,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         preview = nil
         installToolbar()
         for view in views.values {
-            view.needsDisplay = true
+            view.invalidateCanvas()
             view.window?.invalidateCursorRects(for: view)
         }
         redraw()
@@ -548,6 +550,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     static func presentSavePanel(fileName: String) -> URL? {
+        NSApp.activate()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
@@ -741,7 +744,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         keepToolbarOnScreen()
         toolbar?.setUndoEnabled(!undoStack.isEmpty)
         toolbar?.setRedoEnabled(!redoStack.isEmpty)
-        if let activeDisplay { views[activeDisplay]?.needsDisplay = true }
+        if let activeDisplay { views[activeDisplay]?.invalidateCanvas() }
     }
 
     /// A dragged toolbar stays where the user put it. Only an origin that would

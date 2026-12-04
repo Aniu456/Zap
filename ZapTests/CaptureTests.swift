@@ -289,6 +289,32 @@ final class MosaicBufferTests: XCTestCase {
 }
 
 final class CaptureRendererOrientationTests: XCTestCase {
+    @MainActor
+    func testFrozenOverlayKeepsTheSameTopAndBottomAsTheCrop() throws {
+        let image = makeImage(width: 80, height: 64) { _, row in
+            row < 32 ? (255, 0, 0, 255) : (0, 0, 255, 255)
+        }
+        let frame = CGRect(x: 0, y: 0, width: 80, height: 64)
+        let shot = ScreenGrabber.Shot(displayID: 1, frame: frame, image: image)
+        let session = CaptureSession(shots: [shot]) { _ in }
+        let view = CaptureOverlayView(displayID: shot.displayID)
+        view.frame = frame
+        view.session = session
+        view.layoutSubtreeIfNeeded()
+        view.prepareCanvasForDisplay()
+
+        let context = try XCTUnwrap(CGContext(data: nil, width: 80, height: 64,
+            bitsPerComponent: 8, bytesPerRow: 320, space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        let layer = try XCTUnwrap(view.layer)
+        layer.render(in: context)
+        let overlay = try XCTUnwrap(context.makeImage())
+        let top = try XCTUnwrap(sample(overlay, x: 4, yFromTop: 4))
+        let bottom = try XCTUnwrap(sample(overlay, x: 4, yFromTop: 59))
+        XCTAssertGreaterThan(top.0, top.2)
+        XCTAssertGreaterThan(bottom.2, bottom.0)
+    }
+
     func testEmptyMarksKeepTheSameImage() {
         let image = makeImage(width: 2, height: 2) { _, _ in (10, 20, 30, 255) }
         let rendered = CaptureRenderer.render(base: image, marks: [])

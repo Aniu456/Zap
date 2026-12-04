@@ -23,15 +23,28 @@ final class CaptureController {
             }
             guard permission.isTrusted else { throw StartupError.permissionDenied }
         },
-        capture: { try await ScreenGrabber.captureAll() },
-        makePresentation: { shots, completion in
-            CaptureSession(shots: shots, onFinish: completion)
+        capture: CaptureController.acquire,
+        makePresentation: { result, completion in
+            CaptureSession(shots: result.shots, preparedWindows: result.windows, onFinish: completion)
         },
         onOutcome: { [weak self] in self?.handle($0) },
         onFailure: { [weak self] in self?.handleFailure($0) }
     )
 
     private init() {}
+
+    private static func acquire() async throws -> CaptureCoordinator.Acquisition {
+        let screens = ScreenGrabber.screenLayout()
+        // The windows stay hidden and contain no screen pixels until acquisition succeeds.
+        async let shots = ScreenGrabber.captureAll(in: screens)
+        let windows = CaptureWindowGroup(displays: screens.map { ($0.displayID, $0.frame) })
+        do {
+            return try await CaptureCoordinator.Acquisition(shots: shots, windows: windows)
+        } catch {
+            windows.close()
+            throw error
+        }
+    }
 
     func toggle() { coordinator.toggle() }
     func begin() { coordinator.begin() }
@@ -65,7 +78,7 @@ final class CaptureController {
     }
 
     private func restorePreviousApp() {
-        guard let target = FrontmostTracker.shared.targetApp() else { return }
+        guard NSApp.isActive, let target = FrontmostTracker.shared.targetApp() else { return }
         NSApp.yieldActivation(to: target)
         _ = target.activate(from: .current, options: [])
     }

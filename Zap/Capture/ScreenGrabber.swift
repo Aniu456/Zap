@@ -4,6 +4,7 @@ import OSLog
 
 enum ScreenGrabber {
     private static let logger = Logger(subsystem: "com.aniu456.Zap", category: "Capture")
+
     struct Shot: Equatable {
         let displayID: CGDirectDisplayID
         let frame: CGRect
@@ -21,7 +22,7 @@ enum ScreenGrabber {
         case displayLayoutChanged
     }
 
-    private struct ScreenRef: Equatable {
+    struct ScreenRef: Equatable, Sendable {
         let displayID: CGDirectDisplayID
         let frame: CGRect
         let widthPx: Int
@@ -29,7 +30,7 @@ enum ScreenGrabber {
     }
 
     @MainActor
-    private static func screenLayout() -> [ScreenRef] {
+    static func screenLayout() -> [ScreenRef] {
         NSScreen.screens.compactMap { screen in
             let screenNumber = NSDeviceDescriptionKey(rawValue: "NSScreenNumber")
             guard let number = screen.deviceDescription[screenNumber] as? NSNumber else {
@@ -45,84 +46,115 @@ enum ScreenGrabber {
         }
     }
 
-    /// A capture is one transaction: all displays come from the same layout,
-    /// or no overlay is presented. Cancellation never enters the fallback path.
-    @MainActor
-    static func captureAll() async throws -> [Shot] {
+    /// Capture every display concurrently and fall back to ScreenCaptureKit if a
+    /// Quartz image is unavailable or has an unexpected size.
+    static func captureAll(in screens: [ScreenRef]) async throws -> [Shot] {
         try Task.checkCancellation()
-        let screens = screenLayout()
         guard !screens.isEmpty else { throw CaptureError.noDisplays }
-        var shots: [Shot] = []
-        if #available(macOS 15.2, *) {
-            // A display-space capture avoids enumerating every shareable window.
-            shots = try await withThrowingTaskGroup(of: Shot?.self) { group in
-                for screen in screens {
-                    let rect = CGDisplayBounds(screen.displayID)
-                    group.addTask {
-                        try Task.checkCancellation()
-                        do {
-                            let image = try await SCScreenshotManager.captureImage(in: rect)
-                            try Task.checkCancellation()
-                            guard image.width == screen.widthPx, image.height == screen.heightPx else {
-                                logger.notice("Display capture size mismatch; trying fallback; display=\(screen.displayID)")
-                                return nil
-                            }
-                            return Shot(displayID: screen.displayID, frame: screen.frame, image: image)
-                        } catch {
-                            try Task.checkCancellation()
-                            if error is CancellationError { throw error }
-                            logger.error("Display capture failed; trying fallback; display=\(screen.displayID), error=\(String(describing: error), privacy: .public)")
-                            return nil
-                        }
-                    }
-                }
-                var result: [Shot] = []
-                for try await shot in group {
-                    if let shot { result.append(shot) }
-                }
-                return result
-            }
-        }
-        try Task.checkCancellation()
-        let captured = Set(shots.map(\.displayID))
-        let remaining = screens.filter { !captured.contains($0.displayID) }
-        if !remaining.isEmpty {
-            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-            try Task.checkCancellation()
-            let fallback = try await withThrowingTaskGroup(of: Shot.self) { group in
-                for screen in remaining {
-                    guard let display = content.displays.first(where: { $0.displayID == screen.displayID }) else {
-                        throw CaptureError.displayUnavailable(screen.displayID)
-                    }
-                    let filter = SCContentFilter(display: display, excludingWindows: [])
-                    let config = SCStreamConfiguration()
-                    config.width = screen.widthPx
-                    config.height = screen.heightPx
-                    config.showsCursor = false
-                    group.addTask {
-                        try Task.checkCancellation()
-                        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                        try Task.checkCancellation()
-                        guard image.width == screen.widthPx, image.height == screen.heightPx else {
-                            throw CaptureError.invalidImageSize(screen.displayID)
-                        }
-                        return Shot(displayID: screen.displayID, frame: screen.frame, image: image)
-                    }
-                }
-                var result: [Shot] = []
-                for try await shot in group { result.append(shot) }
-                return result
-            }
-            shots.append(contentsOf: fallback)
-        }
-        try Task.checkCancellation()
-        guard screenLayout() == screens else { throw CaptureError.displayLayoutChanged }
-        return shots.sortedByDisplayOrder(screens.map(\.displayID))
-    }
-}
 
-private extension Array where Element == ScreenGrabber.Shot {
-    func sortedByDisplayOrder(_ ids: [CGDirectDisplayID]) -> Self {
-        ids.compactMap { id in first { $0.displayID == id } }
+        var shots: [CGDirectDisplayID: Shot] = [:]
+        await withTaskGroup(of: (CGDirectDisplayID, Shot?).self) { group in
+            for screen in screens {
+                group.addTask {
+                    guard !Task.isCancelled else { return (screen.displayID, nil) }
+                    // This deprecated Quartz API is the fast path; ScreenCaptureKit below remains the fallback.
+                    let image = CGWindowListCreateImage(
+                        CGDisplayBounds(screen.displayID),
+                        .optionOnScreenOnly,
+                        kCGNullWindowID,
+                        [.bestResolution]
+                    )
+                    guard let image,
+                          image.width == screen.widthPx,
+                          image.height == screen.heightPx else {
+                        return (screen.displayID, nil)
+                    }
+                    return (screen.displayID, Shot(displayID: screen.displayID, frame: screen.frame, image: image))
+                }
+            }
+            for await (displayID, shot) in group {
+                if let shot { shots[displayID] = shot }
+            }
+        }
+        try Task.checkCancellation()
+
+        let missing = screens.filter { shots[$0.displayID] == nil }
+        if !missing.isEmpty {
+            logger.notice("Quartz capture incomplete; retrying with ScreenCaptureKit; displays=\(missing.count)")
+            for shot in try await captureWithScreenCaptureKit(missing) {
+                shots[shot.displayID] = shot
+            }
+        }
+        try Task.checkCancellation()
+        guard await screenLayout() == screens else { throw CaptureError.displayLayoutChanged }
+        return try screens.map { screen in
+            guard let shot = shots[screen.displayID] else { throw CaptureError.displayUnavailable(screen.displayID) }
+            return shot
+        }
+    }
+
+    private static func captureWithScreenCaptureKit(_ screens: [ScreenRef]) async throws -> [Shot] {
+        var shots: [CGDirectDisplayID: Shot] = [:]
+        if #available(macOS 15.2, *) {
+            await withTaskGroup(of: (CGDirectDisplayID, Shot?).self) { group in
+                for screen in screens {
+                    group.addTask {
+                        do {
+                            try Task.checkCancellation()
+                            let image = try await SCScreenshotManager.captureImage(in: CGDisplayBounds(screen.displayID))
+                            try Task.checkCancellation()
+                            guard image.width == screen.widthPx, image.height == screen.heightPx else { return (screen.displayID, nil) }
+                            return (screen.displayID, Shot(displayID: screen.displayID, frame: screen.frame, image: image))
+                        } catch {
+                            if !(error is CancellationError) {
+                                logger.error("Direct display capture failed; trying filtered capture; display=\(screen.displayID), error=\(String(describing: error), privacy: .public)")
+                            }
+                            return (screen.displayID, nil)
+                        }
+                    }
+                }
+                for await (displayID, shot) in group {
+                    if let shot { shots[displayID] = shot }
+                }
+            }
+            try Task.checkCancellation()
+        }
+
+        let remaining = screens.filter { shots[$0.displayID] == nil }
+        guard !remaining.isEmpty else { return screens.compactMap { shots[$0.displayID] } }
+
+        try Task.checkCancellation()
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        try Task.checkCancellation()
+        let filters = try remaining.map { screen -> (ScreenRef, SCContentFilter, SCStreamConfiguration) in
+            guard let display = content.displays.first(where: { $0.displayID == screen.displayID }) else {
+                throw CaptureError.displayUnavailable(screen.displayID)
+            }
+            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let configuration = SCStreamConfiguration()
+            configuration.width = screen.widthPx
+            configuration.height = screen.heightPx
+            configuration.showsCursor = false
+            return (screen, filter, configuration)
+        }
+
+        try await withThrowingTaskGroup(of: Shot.self) { group in
+            for (screen, filter, configuration) in filters {
+                group.addTask {
+                    try Task.checkCancellation()
+                    let image = try await SCScreenshotManager.captureImage(
+                        contentFilter: filter,
+                        configuration: configuration
+                    )
+                    try Task.checkCancellation()
+                    guard image.width == screen.widthPx, image.height == screen.heightPx else {
+                        throw CaptureError.invalidImageSize(screen.displayID)
+                    }
+                    return Shot(displayID: screen.displayID, frame: screen.frame, image: image)
+                }
+            }
+            for try await shot in group { shots[shot.displayID] = shot }
+        }
+        return screens.compactMap { shots[$0.displayID] }
     }
 }

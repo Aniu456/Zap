@@ -10,6 +10,11 @@ protocol CapturePresenting: AnyObject {
 /// are injected so cancellation and late callbacks can be tested without the desktop.
 @MainActor
 final class CaptureCoordinator {
+    struct Acquisition {
+        let shots: [ScreenGrabber.Shot]
+        let windows: CaptureWindowGroup?
+    }
+
     enum State: Equatable {
         case idle
         case acquiring(UUID)
@@ -21,14 +26,14 @@ final class CaptureCoordinator {
     private var acquisition: Task<Void, Never>?
     private var presentation: (any CapturePresenting)?
     private let prepare: @MainActor () throws -> Void
-    private let capture: @MainActor () async throws -> [ScreenGrabber.Shot]
-    private let makePresentation: @MainActor ([ScreenGrabber.Shot], @escaping (CaptureSession.Outcome?) -> Void) -> any CapturePresenting
+    private let capture: @MainActor () async throws -> Acquisition
+    private let makePresentation: @MainActor (Acquisition, @escaping (CaptureSession.Outcome?) -> Void) -> any CapturePresenting
     private let onOutcome: @MainActor (CaptureSession.Outcome) -> Void
     private let onFailure: @MainActor (Error) -> Void
 
     init(prepare: @escaping @MainActor () throws -> Void,
-         capture: @escaping @MainActor () async throws -> [ScreenGrabber.Shot],
-         makePresentation: @escaping @MainActor ([ScreenGrabber.Shot], @escaping (CaptureSession.Outcome?) -> Void) -> any CapturePresenting,
+         capture: @escaping @MainActor () async throws -> Acquisition,
+         makePresentation: @escaping @MainActor (Acquisition, @escaping (CaptureSession.Outcome?) -> Void) -> any CapturePresenting,
          onOutcome: @escaping @MainActor (CaptureSession.Outcome) -> Void,
          onFailure: @escaping @MainActor (Error) -> Void) {
         self.prepare = prepare
@@ -55,12 +60,17 @@ final class CaptureCoordinator {
         acquisition = Task { @MainActor [weak self, capture] in
             do {
                 try Task.checkCancellation()
-                let shots = try await capture()
-                try Task.checkCancellation()
-                guard let self, self.state == .acquiring(id) else { return }
-                guard !shots.isEmpty else { throw ScreenGrabber.CaptureError.noDisplays }
+                let result = try await capture()
+                guard !Task.isCancelled, let self, self.state == .acquiring(id) else {
+                    result.windows?.close()
+                    return
+                }
+                guard !result.shots.isEmpty else {
+                    result.windows?.close()
+                    throw ScreenGrabber.CaptureError.noDisplays
+                }
                 self.acquisition = nil
-                let session = self.makePresentation(shots) { [weak self] outcome in
+                let session = self.makePresentation(result) { [weak self] outcome in
                     self?.complete(id: id, outcome: outcome)
                 }
                 self.presentation = session

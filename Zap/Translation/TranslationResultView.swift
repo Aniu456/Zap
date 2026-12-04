@@ -23,7 +23,7 @@ final class TranslationEngine: ObservableObject {
     private var translateTicket = 0
     private var prepare = false
     private var activeKey: String?
-    private let speech = AVSpeechSynthesizer()
+    private lazy var speech = AVSpeechSynthesizer()
     private var speaking: SpeechRole?
 
     enum SpeechRole {
@@ -32,6 +32,7 @@ final class TranslationEngine: ObservableObject {
     }
 
     func stopSpeech() {
+        guard speaking != nil else { return }
         speech.stopSpeaking(at: .immediate)
         speaking = nil
     }

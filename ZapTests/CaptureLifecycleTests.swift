@@ -44,7 +44,7 @@ final class CaptureLifecycleTests: XCTestCase {
         var prepare: () throws -> Void = {}
         lazy var coordinator = CaptureCoordinator(
             prepare: { [unowned self] in try prepare() },
-            capture: { [source] in try await source.capture() },
+            capture: { [source] in .init(shots: try await source.capture(), windows: nil) },
             makePresentation: { [unowned self] _, completion in
                 let session = Presentation(completion: completion)
                 session.onBegin = { [weak self] in self?.onPresent?() }
@@ -185,8 +185,15 @@ final class CaptureLifecycleTests: XCTestCase {
 
     func testCancelBeforeDeferredPresentationCannotResurrectWindows() async throws {
         var completions = 0
-        let session = CaptureSession(shots: [try shot()]) { _ in completions += 1 }
+        let snapshot = try shot()
+        let prepared = CaptureWindowGroup(displays: [(snapshot.displayID, snapshot.frame)])
+        let window = try XCTUnwrap(prepared.windows[snapshot.displayID])
+        XCTAssertFalse(window.isVisible)
+        XCTAssertNil(prepared.views[snapshot.displayID]?.session)
+        let session = CaptureSession(shots: [snapshot], preparedWindows: prepared) { _ in completions += 1 }
         session.begin()
+        session.begin()
+        XCTAssertTrue(prepared.views[snapshot.displayID]?.session === session)
         let windows = NSApp.windows.filter { ($0.contentView as? CaptureOverlayView)?.session === session }
         XCTAssertEqual(windows.count, 1)
         XCTAssertFalse(windows[0].isVisible)

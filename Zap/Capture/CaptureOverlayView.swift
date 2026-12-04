@@ -1,14 +1,14 @@
 import AppKit
 
-final class CaptureWindow: NSWindow {
+final class CaptureWindow: NSPanel {
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 struct CaptureCanvasState {
     var background: CGImage
     var selection: CGRect?
-    /// Mosaic-only composite of 文件夹是不是有点问题啊？应该是，它文件夹分类应该和我大的是同样的。the crop. The selection hole itself always shows `background`.
+    /// Mosaic-only composite of the crop. The selection hole itself always shows `background`.
     var preview: CGImage?
     var marks: [CaptureMark]
     var draft: CaptureMark?
@@ -21,6 +21,12 @@ final class CaptureOverlayView: NSView {
     weak var session: CaptureSession?
 
     private var pointerTracking: NSTrackingArea?
+    private let screenshotLayer = CALayer()
+    private let dimmingLayer = CAShapeLayer()
+    private var displayedBackground: CGImage?
+    private var previousSelection: CGRect?
+    private var previousHint: String?
+    private lazy var annotationView = CaptureOverlayAnnotationView(owner: self)
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -41,6 +47,21 @@ final class CaptureOverlayView: NSView {
     init(displayID: CGDirectDisplayID) {
         self.displayID = displayID
         super.init(frame: .zero)
+
+        wantsLayer = true
+        // Keep the frozen screenshot separate so drag updates don't redraw its full-resolution pixels in AppKit.
+        screenshotLayer.actions = ["contents": NSNull(), "contentsScale": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        dimmingLayer.actions = ["path": NSNull(), "bounds": NSNull(), "position": NSNull()]
+        screenshotLayer.contentsGravity = .resize
+        screenshotLayer.minificationFilter = .linear
+        screenshotLayer.magnificationFilter = .linear
+        dimmingLayer.fillColor = NSColor.black.withAlphaComponent(0.45).cgColor
+        dimmingLayer.fillRule = .evenOdd
+        layer?.addSublayer(screenshotLayer)
+        layer?.addSublayer(dimmingLayer)
+        annotationView.frame = bounds
+        annotationView.autoresizingMask = [.width, .height]
+        addSubview(annotationView)
     }
 
     @available(*, unavailable)
@@ -50,6 +71,14 @@ final class CaptureOverlayView: NSView {
 
     override var isOpaque: Bool { true }
     override var acceptsFirstResponder: Bool { true }
+    override var needsPanelToBecomeKey: Bool { true }
+
+    override func layout() {
+        super.layout()
+        annotationView.frame = bounds
+        updateCanvasLayers()
+        annotationView.setNeedsDisplay(bounds)
+    }
 
     // The initial press may also activate Zap or switch the key display.
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -60,21 +89,62 @@ final class CaptureOverlayView: NSView {
         addCursorRect(bounds, cursor: cursor)
     }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let state = session?.canvasState(for: displayID) else {
-            NSColor.black.setFill()
-            bounds.fill()
-            return
-        }
-        drawImage(state.background, in: bounds)
-        NSColor.black.withAlphaComponent(0.45).setFill()
-        let dimming = NSBezierPath(rect: bounds)
-        if let selection = state.selection, selection.width > 1, selection.height > 1 {
-            dimming.appendRect(selection)
-        }
-        dimming.windingRule = .evenOdd
-        dimming.fill()
+    func prepareCanvasForDisplay() {
+        let state = session?.canvasState(for: displayID)
+        updateCanvasLayers(state: state)
+        previousHint = state?.hint
+        annotationView.setNeedsDisplay(bounds)
+    }
 
+    func invalidateCanvas() {
+        let state = session?.canvasState(for: displayID)
+        updateCanvasLayers(state: state)
+        let selection = state?.selection
+        let visibleSelection = selection.flatMap { $0.width > 1 && $0.height > 1 ? $0 : nil }
+        var damage: CGRect
+        if let previousSelection, let visibleSelection {
+            damage = previousSelection.union(visibleSelection).insetBy(dx: -48, dy: -48)
+        } else if let previousSelection {
+            damage = previousSelection.insetBy(dx: -48, dy: -48)
+        } else if let visibleSelection {
+            damage = visibleSelection.insetBy(dx: -48, dy: -48)
+        } else {
+            damage = .null
+        }
+        let hint = state?.hint ?? ""
+        if previousHint != hint {
+            damage = damage.union(CGRect(x: 0, y: 0, width: bounds.width, height: 56))
+        }
+        previousSelection = visibleSelection
+        previousHint = hint
+        if !damage.isNull { annotationView.setNeedsDisplay(damage.intersection(bounds)) }
+    }
+
+    private func updateCanvasLayers(state suppliedState: CaptureCanvasState? = nil) {
+        guard let state = suppliedState ?? session?.canvasState(for: displayID) else { return }
+        let resized = screenshotLayer.frame != bounds
+        let imageChanged = displayedBackground !== state.background
+        if resized {
+            screenshotLayer.frame = bounds
+            dimmingLayer.frame = bounds
+        }
+        if imageChanged {
+            screenshotLayer.contents = state.background
+            displayedBackground = state.background
+        }
+        if (resized || imageChanged), bounds.width > 0 {
+            screenshotLayer.contentsScale = CGFloat(state.background.width) / bounds.width
+        }
+        let selection = state.selection.flatMap { $0.width > 1 && $0.height > 1 ? $0 : nil }
+        guard resized || previousSelection != selection || dimmingLayer.path == nil else { return }
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        if let selection { path.addRect(selection) }
+        dimmingLayer.path = path
+    }
+
+    fileprivate func drawAnnotations(in _: NSRect) {
+        guard let state = session?.canvasState(for: displayID) else { return }
         if let selection = state.selection, selection.width > 1, selection.height > 1 {
             if let preview = state.preview, let cropSize = state.cropSize {
                 NSGraphicsContext.current?.saveGraphicsState()
@@ -268,5 +338,27 @@ final class CaptureOverlayView: NSView {
         return CaptureGeometry.normalized(
             CGRect(x: topLeft.x, y: topLeft.y, width: bottomRight.x - topLeft.x, height: bottomRight.y - topLeft.y)
         )
+    }
+}
+
+private final class CaptureOverlayAnnotationView: NSView {
+    private weak var owner: CaptureOverlayView?
+
+    init(owner: CaptureOverlayView) {
+        self.owner = owner
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var isOpaque: Bool { false }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        owner?.drawAnnotations(in: dirtyRect)
     }
 }
