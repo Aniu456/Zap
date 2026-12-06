@@ -4,7 +4,7 @@ import XCTest
 
 @MainActor
 final class PinEditingTests: XCTestCase {
-    func testContextMenuCombinesPinControlsAndSelectedEditingActions() throws {
+    private func makePin() throws -> (PinWindowController, CaptureMark, NSRect) {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil,
             pixelsWide: 200, pixelsHigh: 100, bitsPerSample: 8, samplesPerPixel: 4,
             hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
@@ -13,7 +13,28 @@ final class PinEditingTests: XCTestCase {
         let frame = NSRect(x: 75, y: 90, width: 100, height: 50)
         let snapshot = CaptureSession.PinSnapshot(image: NSImage(cgImage: base, size: frame.size),
                                                   base: base, marks: [mark], undo: [[]], redo: [])
-        let pin = PinWindowController(snapshot: snapshot, screenFrame: frame)
+        return (PinWindowController(snapshot: snapshot, screenFrame: frame), mark, frame)
+    }
+
+    func testSavingUsesTheOriginatingPinBeforeAndDuringEditing() async throws {
+        let (pin, _, _) = try makePin()
+        defer { pin.close() }
+        let menu = try XCTUnwrap(pin.window.contentView?.menu)
+        for editing in [false, true] {
+            if editing { menu.performActionForItem(at: menu.indexOfItem(withTitle: L10n.toolBox)) }
+            menu.performActionForItem(at: menu.indexOfItem(withTitle: L10n.saveCapture))
+            for _ in 0..<100 where pin.window.attachedSheet == nil { try await Task.sleep(for: .milliseconds(20)) }
+            let sheet = try XCTUnwrap(pin.window.attachedSheet)
+            XCTAssertNil(NSApp.modalWindow)
+            pin.window.endSheet(sheet, returnCode: .cancel)
+            for _ in 0..<100 where pin.window.attachedSheet != nil { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertTrue(pin.window.isVisible)
+            XCTAssertEqual(pin.window.level, .floating)
+        }
+    }
+
+    func testContextMenuCombinesPinControlsAndSelectedEditingActions() throws {
+        let (pin, mark, frame) = try makePin()
         defer { pin.close() }
 
         let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown,

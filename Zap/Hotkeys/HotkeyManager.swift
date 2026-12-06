@@ -187,20 +187,20 @@ final class HotkeyManager {
     private static func perform(_ id: UInt32) {
         switch id {
         case launcherID, clipboardID:
-            guard !CaptureController.shared.isActive else { return }
+            guard !CaptureController.shared.reservesToolShortcuts else { return }
             if id == launcherID {
                 PaletteController.shared.toggle(.launcher)
             } else {
                 PaletteController.shared.toggle(.clipboard)
             }
         case translationID:
-            if #available(macOS 14.4, *), !CaptureController.shared.isActive {
+            if #available(macOS 14.4, *), !CaptureController.shared.reservesToolShortcuts {
                 TranslationWindowController.shared.translateSelection()
             }
         case CaptureFeature.hotkeyID:
             CaptureController.shared.toggle()
         default:
-            if let app = shared.applications[id], !CaptureController.shared.isActive {
+            if let app = shared.applications[id], !CaptureController.shared.reservesToolShortcuts {
                 AppIndex.shared.launch(app)
             }
         }

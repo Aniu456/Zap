@@ -2,6 +2,7 @@ import Foundation
 
 @MainActor
 protocol CapturePresenting: AnyObject {
+    var isChoosingSaveLocation: Bool { get }
     func begin()
     func cancel()
 }
@@ -23,6 +24,7 @@ final class CaptureCoordinator {
 
     private(set) var state: State = .idle
     var isActive: Bool { state != .idle }
+    var reservesToolShortcuts: Bool { isActive && presentation?.isChoosingSaveLocation != true }
     private var acquisition: Task<Void, Never>?
     private var presentation: (any CapturePresenting)?
     private let prepare: @MainActor () throws -> Void

@@ -493,7 +493,9 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
             let modifiers = event.modifierFlags.rawValue
             let isRepeat = event.isARepeat
             let consumed = MainActor.assumeIsolated {
-                TranslationWindowController.shared.handleKey(code: code, modifierRaw: modifiers, isRepeat: isRepeat)
+                let controller = TranslationWindowController.shared
+                guard let panel = controller.panel, event.window === panel else { return false }
+                return controller.handleKey(code: code, modifierRaw: modifiers, isRepeat: isRepeat)
             }
             return consumed ? nil : event
         }

@@ -2,7 +2,6 @@ import AppKit
 import Carbon
 import SwiftUI
 import Translation
-import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @ObservedObject private var settings = SettingsStore.shared
@@ -10,7 +9,6 @@ struct SettingsView: View {
     @ObservedObject private var screenRecording = ScreenRecordingPermission.shared
     @ObservedObject private var clipboard = ClipboardStore.shared
     @Environment(\.colorScheme) private var colorScheme
-    @State private var confirmClear = false
 
     var body: some View {
         Form {
@@ -127,16 +125,7 @@ struct SettingsView: View {
                     .help(shortcut.app.path)
                 }
                 Button("添加应用…") {
-                    let panel = NSOpenPanel()
-                    panel.allowedContentTypes = [.applicationBundle]
-                    panel.allowsMultipleSelection = true
-                    panel.directoryURL = URL(fileURLWithPath: "/Applications")
-                    guard panel.runModal() == .OK else { return }
-                    for url in panel.urls {
-                        if let app = AppScanner.makeApp(url: url.resolvingSymlinksInPath().standardizedFileURL) {
-                            settings.addApplication(app)
-                        }
-                    }
+                    SettingsWindowController.shared.chooseApplications()
                 }
             } header: {
                 Text("应用快捷键")
@@ -211,7 +200,7 @@ struct SettingsView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Button(L10n.clearHistory, role: .destructive) {
-                    confirmClear = true
+                    SettingsWindowController.shared.confirmClearHistory()
                 }
                 .disabled(clipboard.items.isEmpty)
             } header: {
@@ -235,14 +224,6 @@ struct SettingsView: View {
         .scrollContentBackground(.hidden)
         .background(colors.background)
         .environment(\.locale, Locale(identifier: "zh-Hans-SG"))
-        .alert(L10n.clearTitle, isPresented: $confirmClear) {
-            Button(L10n.clearConfirm, role: .destructive) {
-                clipboard.removeAll()
-            }
-            Button(L10n.cancel, role: .cancel) {}
-        } message: {
-            Text(L10n.clearMessage)
-        }
         .onAppear {
             access.refresh()
             screenRecording.refresh()
@@ -290,8 +271,8 @@ private struct HotkeyRow: View {
         }
         .onAppear { capture.onCapture = onChange }
         .onDisappear { capture.stop() }
-        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
-            if capture.recording { capture.stop() }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            if capture.recording, note.object as? NSWindow === capture.window { capture.stop() }
         }
     }
 }
@@ -300,6 +281,7 @@ private struct HotkeyRow: View {
 private final class HotkeyCapture: ObservableObject {
     @Published var recording = false
     var onCapture: ((HotkeyChord) -> Void)?
+    private(set) weak var window: NSWindow?
     private var monitor: Any?
     private static weak var active: HotkeyCapture?
 
@@ -314,7 +296,9 @@ private final class HotkeyCapture: ObservableObject {
     }
 
     func begin() {
+        guard let owner = NSApp.keyWindow else { return }
         HotkeyCapture.active?.stop()
+        window = owner
         recording = true
         HotkeyCapture.active = self
         HotkeyManager.shared.setSuspended(true)
@@ -322,7 +306,9 @@ private final class HotkeyCapture: ObservableObject {
             let code = event.keyCode
             let modifiers = event.modifierFlags.rawValue
             let consumed = MainActor.assumeIsolated {
-                HotkeyCapture.active?.consume(keyCode: code, modifierRaw: modifiers) ?? false
+                guard let active = HotkeyCapture.active, let owner = active.window,
+                      owner.isKeyWindow, event.window === owner else { return false }
+                return active.consume(keyCode: code, modifierRaw: modifiers)
             }
             return consumed ? nil : event
         }
@@ -331,6 +317,7 @@ private final class HotkeyCapture: ObservableObject {
     func stop() {
         let shouldRestore = HotkeyCapture.active === self || monitor != nil
         recording = false
+        window = nil
         if HotkeyCapture.active === self {
             HotkeyCapture.active = nil
         }
