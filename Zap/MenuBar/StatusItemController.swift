@@ -1,12 +1,11 @@
 import AppKit
-import Sparkle
 
 @MainActor
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let item: NSStatusItem
-    private let updater: SPUStandardUpdaterController
+    private let updater: UpdateController
 
-    init(updater: SPUStandardUpdaterController) {
+    init(updater: UpdateController) {
         self.updater = updater
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
@@ -62,7 +61,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         let updates = NSMenuItem(
             title: L10n.checkForUpdates,
-            action: #selector(SPUStandardUpdaterController.checkForUpdates(_:)),
+            action: #selector(UpdateController.checkForUpdates(_:)),
             keyEquivalent: ""
         )
         updates.target = updater

@@ -25,6 +25,7 @@ final class CaptureLifecycleTests: XCTestCase {
 
     @MainActor
     private final class Presentation: CapturePresenting {
+        var isChoosingSaveLocation = false
         let completion: (CaptureSession.Outcome?) -> Void
         var begins = 0
         var cancels = 0
@@ -94,6 +95,21 @@ final class CaptureLifecycleTests: XCTestCase {
         h.coordinator.cancel()
         XCTAssertEqual(h.sessions[0].cancels, 1)
         XCTAssertEqual(h.coordinator.state, .idle)
+    }
+
+    func testToolShortcutsAvailableWhileChoosingSaveLocation() async throws {
+        let h = Harness()
+        XCTAssertFalse(h.coordinator.reservesToolShortcuts)
+        await start(h)
+        XCTAssertTrue(h.coordinator.reservesToolShortcuts)
+        try await present(h)
+        XCTAssertTrue(h.coordinator.reservesToolShortcuts)
+        h.sessions[0].isChoosingSaveLocation = true
+        XCTAssertFalse(h.coordinator.reservesToolShortcuts)
+        h.sessions[0].isChoosingSaveLocation = false
+        XCTAssertTrue(h.coordinator.reservesToolShortcuts)
+        h.coordinator.cancel()
+        XCTAssertFalse(h.coordinator.reservesToolShortcuts)
     }
 
     func testCancelledAcquisitionCannotPresentOverNewSession() async throws {

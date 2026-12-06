@@ -9,6 +9,7 @@ final class PinWindowController: NSObject, NSMenuDelegate {
     var onClose: (() -> Void)?
 
     private var snapshot: CaptureSession.PinSnapshot
+    private static let saveErrorNotice = NoticePresenter(windowTitle: L10n.saveCapture)
     private var editor: CaptureSession?
     private lazy var optionsMenu = makeMenu()
 
@@ -133,11 +134,20 @@ final class PinWindowController: NSObject, NSMenuDelegate {
 
     @objc private func savePin() {
         if let editor { editor.saveToFile(); return }
-        guard let url = CaptureSession.presentSavePanel(fileName: CaptureSession.defaultFileName()),
+        guard window.attachedSheet == nil,
               let image = snapshot.rendered ?? snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
-        PendingFileOperations.shared.start {
-            do { _ = try await CaptureRenderer.exportPNG(image, to: url) }
-            catch { NSApp.presentError(error) }
+        CaptureSession.presentSavePanel(fileName: CaptureSession.defaultFileName(), for: window) { [weak self] url in
+            guard let self, let url, window.isVisible else { return }
+            PendingFileOperations.shared.start { [weak self] in
+                do { _ = try await CaptureRenderer.exportPNG(image, to: url) }
+                catch {
+                    if let window = self?.window, window.isVisible, window.attachedSheet == nil {
+                        NSAlert(error: error).beginSheetModal(for: window, completionHandler: nil)
+                    } else {
+                        Self.saveErrorNotice.show(error.localizedDescription, detail: (error as NSError).localizedRecoverySuggestion)
+                    }
+                }
+            }
         }
     }
 
@@ -152,6 +162,7 @@ final class PinWindowController: NSObject, NSMenuDelegate {
 
     @objc func close() {
         editor?.cancel()
+        if let sheet = window.attachedSheet { window.endSheet(sheet, returnCode: .cancel) }
         (window.contentView as? PinContentView)?.loupe.hide()
         window.orderOut(nil)
         window.contentView = nil

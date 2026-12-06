@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
@@ -33,6 +34,34 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             timer.tolerance = 0.25
             RunLoop.main.add(timer, forMode: .default)
             permissionTimer = timer
+        }
+    }
+
+    func chooseApplications() {
+        guard let window, window.attachedSheet == nil else { return }
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = true
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.beginSheetModal(for: window) { response in
+            guard response == .OK else { return }
+            for url in panel.urls {
+                if let app = AppScanner.makeApp(url: url.resolvingSymlinksInPath().standardizedFileURL) {
+                    SettingsStore.shared.addApplication(app)
+                }
+            }
+        }
+    }
+
+    func confirmClearHistory() {
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = L10n.clearTitle
+        alert.informativeText = L10n.clearMessage
+        alert.addButton(withTitle: L10n.cancel)
+        alert.addButton(withTitle: L10n.clearConfirm).hasDestructiveAction = true
+        alert.beginSheetModal(for: window) { response in
+            if response == .alertSecondButtonReturn { ClipboardStore.shared.removeAll() }
         }
     }
 

@@ -1,5 +1,4 @@
 import AppKit
-import Sparkle
 
 /// A nib-less AppKit app does not install an `@main` delegate on its own.
 /// `NSApplication.delegate` is weak, so this entry point retains the delegate.
@@ -46,8 +45,7 @@ final class PendingFileOperations {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    private let updatePresenter = UpdatePresenter()
-    private var updaterController: SPUStandardUpdaterController?
+    private let updaterController = UpdateController()
     private var statusItem: StatusItemController?
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -56,17 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let updaterController = SPUStandardUpdaterController(
-            startingUpdater: true,
-            updaterDelegate: nil,
-            userDriverDelegate: updatePresenter
-        )
-        #if DEBUG
-        // Local Run builds have no EdDSA public key. Skip the daily feed check.
-        updaterController.updater.automaticallyChecksForUpdates = false
-        #endif
-        self.updaterController = updaterController
-
+        updaterController.start()
         statusItem = StatusItemController(updater: updaterController)
         FrontmostTracker.shared.start()
         AccessibilityPermission.shared.start()
@@ -85,7 +73,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func checkForUpdates(_ sender: Any?) {
-        updaterController?.checkForUpdates(sender)
+        updaterController.checkForUpdates(sender)
     }
 
     func applicationDidResignActive(_ notification: Notification) {

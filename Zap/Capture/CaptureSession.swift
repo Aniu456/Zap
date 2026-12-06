@@ -37,9 +37,12 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     let loupe = PixelLoupe()
     private let shots: [ScreenGrabber.Shot]
     private let onFinish: (Outcome?) -> Void
-    private let chooseSaveURL: (String) -> URL?
-    private var isSaving = false
+    typealias SaveDestinationPicker = (String, NSWindow, @escaping (URL?) -> Void) -> Void
+    private let chooseSaveURL: SaveDestinationPicker
+    private weak var saveOwner: NSWindow?
+    var isChoosingSaveLocation: Bool { saveOwner != nil }
     private(set) var exportTask: Task<Void, Never>?
+    private var acceptsEdits: Bool { !finished && !isChoosingSaveLocation && exportTask == nil }
     private var windowGroup: CaptureWindowGroup?
     private weak var pinCanvas: CaptureOverlayView?
     private var windows: [CGDirectDisplayID: NSWindow] {
@@ -78,7 +81,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     init(shots: [ScreenGrabber.Shot], preparedWindows: CaptureWindowGroup? = nil,
-         chooseSaveURL: ((String) -> URL?)? = nil,
+         chooseSaveURL: SaveDestinationPicker? = nil,
          onFinish: @escaping (Outcome?) -> Void) {
         self.shots = shots
         self.windowGroup = preparedWindows
@@ -140,7 +143,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func mouseDown(displayID: CGDirectDisplayID, point: CGPoint) {
-        guard !finished, exportTask == nil, textField == nil else { return }
+        guard acceptsEdits, textField == nil else { return }
         InteractionActivity.mark()
         switch phase {
         case .selecting:
@@ -177,7 +180,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func mouseDragged(displayID: CGDirectDisplayID, point: CGPoint) {
-        guard !finished, exportTask == nil, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
+        guard acceptsEdits, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
         InteractionActivity.mark()
         switch phase {
         case .selecting:
@@ -206,7 +209,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func mouseUp(displayID: CGDirectDisplayID, point: CGPoint) {
-        guard !finished, exportTask == nil, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
+        guard acceptsEdits, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
         let start = dragStart
         self.dragStart = nil
         switch phase {
@@ -260,7 +263,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func updateLoupe(in view: CaptureOverlayView, point: CGPoint) {
-        guard pinCanvas == nil, !finished, textField == nil, movingText == nil, view.hitTest(point) === view,
+        guard pinCanvas == nil, !finished, !isChoosingSaveLocation, textField == nil, movingText == nil, view.hitTest(point) === view,
               let shot = shots.first(where: { $0.displayID == view.displayID }) else {
             loupe.hide()
             return
@@ -269,7 +272,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func keyDown(_ event: NSEvent) {
-        if finished || textField != nil { return }
+        if finished || isChoosingSaveLocation || textField != nil { return }
         if exportTask != nil {
             if event.keyCode == UInt16(kVK_Escape) { cancel(reason: "escape") }
             return
@@ -345,7 +348,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     var canRedo: Bool { !redoStack.isEmpty }
 
     func setTool(_ tool: CaptureTool) {
-        guard !finished, exportTask == nil else { return }
+        guard acceptsEdits else { return }
         commitText()
         self.tool = tool
         toolbar?.setTool(tool)
@@ -353,7 +356,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func undo() {
-        guard !finished, exportTask == nil else { return }
+        guard acceptsEdits else { return }
         guard let previous = undoStack.popLast() else {
             NSSound.beep()
             return
@@ -366,7 +369,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func redo() {
-        guard !finished, exportTask == nil else { return }
+        guard acceptsEdits else { return }
         guard let next = redoStack.popLast() else {
             NSSound.beep()
             return
@@ -522,7 +525,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func commit(pin: Bool) {
-        guard !finished, exportTask == nil else { return }
+        guard acceptsEdits else { return }
         commitText()
         guard let rendered = exportRender(), let crop else { return }
         if pin {
@@ -555,30 +558,35 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     func saveToFile() {
-        guard !finished, exportTask == nil else { return }
+        guard acceptsEdits else { return }
         commitText()
-        guard !isSaving, let crop else { return }
-        isSaving = true
-        defer { isSaving = false }
-        let previousLevels = windows.mapValues(\.level)
-        for window in windows.values {
-            window.level = .floating
+        guard let crop, let display = activeDisplay, let owner = windows[display],
+              owner.attachedSheet == nil else { return }
+        saveOwner = owner
+        loupe.hide()
+        let previousLevel = owner.level
+        let otherWindows = windows.values.filter { $0 !== owner && $0.isVisible }
+        otherWindows.forEach { $0.orderOut(nil) }
+        if pinCanvas == nil { owner.level = .normal }
+        chooseSaveURL(Self.defaultFileName(), owner) { [weak self, weak owner] url in
+            guard let self, let owner, !finished, saveOwner === owner else { return }
+            saveOwner = nil
+            owner.level = previousLevel
+            otherWindows.forEach { $0.orderFrontRegardless() }
+            guard let url, let rendered = exportRender() else { return }
+            export(rendered, base: crop, to: url)
         }
-        let url = chooseSaveURL(Self.defaultFileName())
-        for (displayID, window) in windows {
-            window.level = previousLevels[displayID] ?? .screenSaver
-        }
-        guard !finished, let url, let rendered = exportRender() else { return }
-        export(rendered, base: crop, to: url)
     }
 
-    static func presentSavePanel(fileName: String) -> URL? {
+    static func presentSavePanel(fileName: String, for owner: NSWindow, completion: @escaping (URL?) -> Void) {
         NSApp.activate()
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.png]
         panel.canCreateDirectories = true
         panel.nameFieldStringValue = fileName
-        return panel.runModal() == .OK ? panel.url : nil
+        panel.beginSheetModal(for: owner) { response in
+            completion(response == .OK ? panel.url : nil)
+        }
     }
 
     private func exportRender() -> (image: CGImage, screenFrame: NSRect)? {
@@ -798,6 +806,10 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private func finish(_ outcome: Outcome?) {
         guard !finished else { return }
         finished = true
+        if let owner = saveOwner {
+            saveOwner = nil
+            if let sheet = owner.attachedSheet { owner.endSheet(sheet, returnCode: .cancel) }
+        }
         exportTask?.cancel()
         let result: String
         switch outcome {

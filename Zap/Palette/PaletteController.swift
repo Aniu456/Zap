@@ -120,8 +120,10 @@ final class PaletteController: ObservableObject {
         installKeyMonitor()
         installClickMonitor()
         // makeKey on the same turn as installing the hosting view throws on newer AppKit.
-        DispatchQueue.main.async { [weak self] in
+        let previousKeyWindow = NSApp.keyWindow
+        DispatchQueue.main.async { [weak self, weak previousKeyWindow] in
             guard self?.isPresented == true else { return }
+            if let key = NSApp.keyWindow, key !== previousKeyWindow && key !== panel { return }
             panel.makeKey()
             panel.focusSearch()
             if self?.mode == .launcher { self?.launcher.refreshIfStale() }
@@ -467,11 +469,12 @@ final class PaletteController: ObservableObject {
 
     private func installKeyMonitor() {
         guard keyMonitor == nil else { return }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             let code = event.keyCode
             let modifiers = event.modifierFlags.rawValue
             let consumed = MainActor.assumeIsolated {
-                PaletteController.shared.handleKey(code: code, modifierRaw: modifiers)
+                guard let self, let panel = self.panel, event.window === panel, panel.isKeyWindow else { return false }
+                return self.handleKey(code: code, modifierRaw: modifiers)
             }
             return consumed ? nil : event
         }
