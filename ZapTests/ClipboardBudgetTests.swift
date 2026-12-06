@@ -188,7 +188,7 @@ final class ClipboardStoreBudgetTests: XCTestCase {
         XCTAssertTrue(fileExists("pinned.png", in: directory))
         XCTAssertTrue(fileExists("newer.png", in: directory))
         XCTAssertFalse(fileExists("older.png", in: directory))
-        let saved = try JSONDecoder().decode([ClipboardItem].self, from: Data(contentsOf: historyURL(directory)))
+        let saved = try ClipboardHistoryDatabase.read(in: directory)
         XCTAssertEqual(saved.map(\.contentHash), ["newer", "pinned"])
     }
 
@@ -242,7 +242,7 @@ final class ClipboardStoreBudgetTests: XCTestCase {
         XCTAssertTrue(store.items.contains(where: { $0.contentHash == "u199" }))
         XCTAssertLessThanOrEqual(store.totalByteCount, ClipboardPolicy.maxDiskBytes)
         XCTAssertNil(store.limitWarning)
-        let saved = try JSONDecoder().decode([ClipboardItem].self, from: Data(contentsOf: historyURL(directory)))
+        let saved = try ClipboardHistoryDatabase.read(in: directory)
         XCTAssertEqual(saved.map(\.contentHash), store.items.map(\.contentHash))
         XCTAssertFalse(saved.contains(where: { $0.contentHash == "u0" }))
     }

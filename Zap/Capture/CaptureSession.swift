@@ -8,10 +8,21 @@ import OSLog
 final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     struct PinSnapshot {
         let image: NSImage
+        let rendered: CGImage?
         let base: CGImage
         let marks: [CaptureMark]
         let undo: [[CaptureMark]]
         let redo: [[CaptureMark]]
+
+        init(image: NSImage, base: CGImage, marks: [CaptureMark], undo: [[CaptureMark]],
+             redo: [[CaptureMark]], rendered: CGImage? = nil) {
+            self.image = image
+            self.rendered = rendered
+            self.base = base
+            self.marks = marks
+            self.undo = undo
+            self.redo = redo
+        }
     }
 
     private(set) var exportedPin: PinSnapshot?
@@ -44,8 +55,10 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private var dragStart: CGPoint?
     private var selection: CGRect?
     private var crop: CGImage?
+    private var cachedRender: (base: CGImage, marks: [CaptureMark], image: CGImage)?
     private var previewMosaics: [CaptureMark] = []
-    private var preview: CGImage?
+    private var preview: CaptureMosaicPreview?
+    private var mosaicPatches: [CaptureRenderer.MosaicPatch?] = []
     private var marks: [CaptureMark] = []
     private var undoStack: [[CaptureMark]] = []
     private var redoStack: [[CaptureMark]] = []
@@ -53,7 +66,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private(set) var tool: CaptureTool = .arrow
     private var textField: NSTextField?
     private var textEditor: CaptureTextEditor?
-    private var movingText: (index: Int, before: [CaptureMark])?
+    private var movingText: (index: Int, bounds: CGRect, before: [CaptureMark])?
     private var toolbar: CaptureToolbar?
     private var finished = false
     private let logger = Logger(subsystem: "com.aniu456.Zap", category: "Capture")
@@ -91,6 +104,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         crop = snapshot.base
         phase = .editing
         marks = snapshot.marks
+        if let rendered = snapshot.rendered { cachedRender = (snapshot.base, marks, rendered) }
         undoStack = snapshot.undo
         redoStack = snapshot.redo
         refreshPreview()
@@ -127,6 +141,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
 
     func mouseDown(displayID: CGDirectDisplayID, point: CGPoint) {
         guard !finished, exportTask == nil, textField == nil else { return }
+        InteractionActivity.mark()
         switch phase {
         case .selecting:
             activeDisplay = displayID
@@ -140,9 +155,9 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         case .editing:
             guard displayID == activeDisplay, let selection, selection.contains(point) else { return }
             if tool == .text {
-                if let index = textMark(at: point) {
+                if let (index, bounds) = textMark(at: point) {
                     dragStart = point
-                    movingText = (index, marks)
+                    movingText = (index, bounds, marks)
                     loupe.hide()
                     return
                 }
@@ -163,6 +178,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
 
     func mouseDragged(displayID: CGDirectDisplayID, point: CGPoint) {
         guard !finished, exportTask == nil, textField == nil, let dragStart, let local = pointInActiveView(from: displayID, point: point) else { return }
+        InteractionActivity.mark()
         switch phase {
         case .selecting:
             guard let activeDisplay else { return }
@@ -179,11 +195,13 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
                 return
             }
             if tool == .pencil || tool == .marker {
-                appendStroke(to: local, from: dragStart)
+                let segment = appendStroke(to: local, from: dragStart)
+                if let segment { redraw(strokeSegment: segment, updateToolbar: false) }
+                return
             } else {
                 draft = mark(from: dragStart, to: local)
             }
-            redraw()
+            redraw(updateToolbar: false)
         }
     }
 
@@ -430,22 +448,27 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         return CGRect(x: topLeft.x, y: topLeft.y - font.ascender, width: size.width, height: size.height)
     }
 
-    private func textMark(at point: CGPoint) -> Int? {
-        marks.indices.reversed().first { index in
-            textBounds(marks[index])?.insetBy(dx: -4, dy: -4).contains(point) == true
+    private func textMark(at point: CGPoint) -> (Int, CGRect)? {
+        for index in marks.indices.reversed() {
+            if let bounds = textBounds(marks[index]), bounds.insetBy(dx: -4, dy: -4).contains(point) {
+                return (index, bounds)
+            }
         }
+        return nil
     }
 
     private func moveText(to point: CGPoint, from start: CGPoint) {
         guard let movingText, let selection, let crop,
-              case .text(let string, let origin, let fontSize) = movingText.before[movingText.index],
-              let bounds = textBounds(movingText.before[movingText.index]) else { return }
+              case .text(let string, let origin, let fontSize) = movingText.before[movingText.index] else { return }
+        let bounds = movingText.bounds
         let x = min(max(bounds.minX + point.x - start.x, selection.minX), max(selection.minX, selection.maxX - bounds.width))
         let y = min(max(bounds.minY + point.y - start.y, selection.minY), max(selection.minY, selection.maxY - bounds.height))
         let moved = CGPoint(x: origin.x + (x - bounds.minX) * CGFloat(crop.width) / selection.width,
                             y: origin.y - (y - bounds.minY) * CGFloat(crop.height) / selection.height)
-        marks[movingText.index] = .text(string, origin: moved, fontSize: fontSize)
-        redraw()
+        let mark = CaptureMark.text(string, origin: moved, fontSize: fontSize)
+        guard mark != marks[movingText.index] else { return }
+        marks[movingText.index] = mark
+        redraw(updateToolbar: false)
     }
 
     private func presentTextField(at point: CGPoint) {
@@ -528,7 +551,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     private func pinSnapshot(_ image: CGImage, size: CGSize, base: CGImage) -> PinSnapshot {
-        PinSnapshot(image: NSImage(cgImage: image, size: size), base: base, marks: marks, undo: undoStack, redo: redoStack)
+        PinSnapshot(image: NSImage(cgImage: image, size: size), base: base, marks: marks, undo: undoStack, redo: redoStack, rendered: image)
     }
 
     func saveToFile() {
@@ -561,9 +584,16 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private func exportRender() -> (image: CGImage, screenFrame: NSRect)? {
         guard let crop, let selection, let displayID = activeDisplay,
               let shot = shots.first(where: { $0.displayID == displayID }) else { return nil }
-        guard let rendered = CaptureRenderer.render(base: crop, marks: marks) else {
-            logger.error("Capture rendering failed")
-            return nil
+        let rendered: CGImage
+        if let cachedRender, cachedRender.base === crop, cachedRender.marks == marks {
+            rendered = cachedRender.image
+        } else {
+            guard let image = CaptureRenderer.render(base: crop, marks: marks) else {
+                logger.error("Capture rendering failed")
+                return nil
+            }
+            cachedRender = (crop, marks, image)
+            rendered = image
         }
         let pointSize = NSSize(width: max(selection.width, 1), height: max(selection.height, 1))
         let screenFrame = NSRect(
@@ -583,21 +613,17 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     }
 
     private func refreshPreview() {
-        guard let crop else {
-            preview = nil
-            return
-        }
-        let mosaics = marks.filter { mark in
-            if case .mosaic = mark { return true }
-            return false
-        }
+        guard let crop else { return }
+        let mosaics = marks.filter { if case .mosaic = $0 { return true }; return false }
         guard mosaics != previewMosaics else { return }
-        previewMosaics = mosaics
-        guard !mosaics.isEmpty else {
-            preview = nil
-            return
+        let shared = zip(mosaics, previewMosaics).prefix { $0 == $1 }.count
+        mosaicPatches.removeLast(mosaicPatches.count - shared)
+        for mark in mosaics.dropFirst(shared) {
+            guard case .mosaic(let rect) = mark else { continue }
+            mosaicPatches.append(CaptureRenderer.mosaicPatch(base: crop, rect: rect, after: mosaicPatches.compactMap { $0 }))
         }
-        preview = CaptureRenderer.render(base: crop, marks: mosaics)
+        previewMosaics = mosaics
+        preview = mosaics.isEmpty ? nil : CaptureMosaicPreview(patches: mosaicPatches.compactMap { $0 })
     }
 
     private func mark(from start: CGPoint, to end: CGPoint) -> CaptureMark? {
@@ -621,16 +647,16 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         }
     }
 
-    private func appendStroke(to viewPoint: CGPoint, from start: CGPoint) {
-        guard let selection, let crop else { return }
+    private func appendStroke(to viewPoint: CGPoint, from start: CGPoint) -> CaptureMark? {
+        guard let selection, let crop else { return nil }
         let imageSize = CGSize(width: crop.width, height: crop.height)
         let pixel = CaptureGeometry.cropPixel(fromViewPoint: viewPoint, selection: selection, imageSize: imageSize)
         if case .stroke(var points, let width, let alpha) = draft {
-            if let last = points.last, hypot(last.x - pixel.x, last.y - pixel.y) < 0.8 { return }
+            guard let last = points.last, hypot(last.x - pixel.x, last.y - pixel.y) >= 0.8 else { return nil }
             draft = nil  // Release the previous array owner before extending the stroke.
             points.append(pixel)
             draft = .stroke(points: points, width: width, alpha: alpha)
-            return
+            return .stroke(points: [last, pixel], width: width, alpha: alpha)
         }
         let origin = CaptureGeometry.cropPixel(fromViewPoint: start, selection: selection, imageSize: imageSize)
         switch tool {
@@ -641,6 +667,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         default:
             break
         }
+        return draft
     }
 
     private func strokeWidth(_ points: CGFloat) -> CGFloat {
@@ -740,11 +767,13 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         return intersection
     }
 
-    private func redraw() {
-        keepToolbarOnScreen()
-        toolbar?.setUndoEnabled(!undoStack.isEmpty)
-        toolbar?.setRedoEnabled(!redoStack.isEmpty)
-        if let activeDisplay { views[activeDisplay]?.invalidateCanvas() }
+    private func redraw(strokeSegment: CaptureMark? = nil, updateToolbar: Bool = true) {
+        if updateToolbar {
+            keepToolbarOnScreen()
+            toolbar?.setUndoEnabled(!undoStack.isEmpty)
+            toolbar?.setRedoEnabled(!redoStack.isEmpty)
+        }
+        if let activeDisplay { views[activeDisplay]?.invalidateCanvas(strokeSegment: strokeSegment) }
     }
 
     /// A dragged toolbar stays where the user put it. Only an origin that would

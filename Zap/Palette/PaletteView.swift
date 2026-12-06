@@ -252,7 +252,7 @@ struct PaletteView: View {
     @ViewBuilder
     private func clipIcon(_ item: ClipboardItem) -> some View {
         if item.kind == .image {
-            PaletteLoadedIcon(id: "\(item.imageFilename ?? item.id.uuidString):\(displayScale)", symbol: "photo", size: 32) {
+            PaletteLoadedIcon(id: "\(item.imageFilename ?? item.id.uuidString):\(displayScale)", symbol: "photo", size: 32, visibleOnly: true) {
                 await clipboard.loadThumbnail(for: item, scale: displayScale)
             }
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -518,12 +518,30 @@ struct PaletteLoadedIcon: View {
     let id: String
     let symbol: String
     let size: CGFloat
+    var visibleOnly = false
     let load: @MainActor () async -> NSImage?
     @State private var image: NSImage?
+    @State private var loadedID: String?
+    @State private var inViewport = false
 
     var body: some View {
+        if visibleOnly {
+            icon.onGeometryChange(for: Bool.self) { geometry in
+                guard let viewport = geometry.bounds(of: .scrollView) else { return false }
+                let local = geometry.frame(in: .scrollView)
+                return CGRect(origin: .zero, size: viewport.size).intersects(local)
+            } action: { inViewport = $0 }
+                .task(id: inViewport ? id : nil) {
+                    if inViewport { await loadImage() }
+                }
+        } else {
+            icon.task(id: id) { await loadImage() }
+        }
+    }
+
+    private var icon: some View {
         Group {
-            if let image {
+            if loadedID == id, let image {
                 Image(nsImage: image).resizable().scaledToFill()
             } else {
                 Image(systemName: symbol).foregroundStyle(.secondary)
@@ -531,12 +549,14 @@ struct PaletteLoadedIcon: View {
         }
         .frame(width: size, height: size)
         .clipped()
-        .task(id: id) {
-            image = nil
-            let loaded = await load()
-            guard !Task.isCancelled else { return }
-            image = loaded
-        }
+    }
+
+    private func loadImage() async {
+        guard loadedID != id else { return }
+        let loaded = await load()
+        guard !Task.isCancelled else { return }
+        loadedID = id
+        image = loaded
     }
 }
 

@@ -5,11 +5,17 @@ final class CaptureWindow: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+final class CaptureMosaicPreview {
+    let patches: [CaptureRenderer.MosaicPatch]
+
+    init(patches: [CaptureRenderer.MosaicPatch]) { self.patches = patches }
+}
+
 struct CaptureCanvasState {
     var background: CGImage
     var selection: CGRect?
     /// Mosaic-only composite of the crop. The selection hole itself always shows `background`.
-    var preview: CGImage?
+    var preview: CaptureMosaicPreview?
     var marks: [CaptureMark]
     var draft: CaptureMark?
     var cropSize: CGSize?
@@ -26,6 +32,11 @@ final class CaptureOverlayView: NSView {
     private var displayedBackground: CGImage?
     private var previousSelection: CGRect?
     private var previousHint: String?
+    private var previousMarks: [CaptureMark] = []
+    private var previousMarkBounds: [CGRect] = []
+    private var previousDraftBounds = CGRect.null
+    private var previousPreview: CaptureMosaicPreview?
+    private var previousCropSize: CGSize?
     private lazy var annotationView = CaptureOverlayAnnotationView(owner: self)
 
     override func updateTrackingAreas() {
@@ -90,34 +101,85 @@ final class CaptureOverlayView: NSView {
     }
 
     func prepareCanvasForDisplay() {
-        let state = session?.canvasState(for: displayID)
-        updateCanvasLayers(state: state)
-        previousHint = state?.hint
+        invalidateCanvas()
         annotationView.setNeedsDisplay(bounds)
     }
 
-    func invalidateCanvas() {
+    func invalidateCanvas(strokeSegment: CaptureMark? = nil) {
         let state = session?.canvasState(for: displayID)
         updateCanvasLayers(state: state)
-        let selection = state?.selection
-        let visibleSelection = selection.flatMap { $0.width > 1 && $0.height > 1 ? $0 : nil }
-        var damage: CGRect
-        if let previousSelection, let visibleSelection {
-            damage = previousSelection.union(visibleSelection).insetBy(dx: -48, dy: -48)
-        } else if let previousSelection {
-            damage = previousSelection.insetBy(dx: -48, dy: -48)
-        } else if let visibleSelection {
-            damage = visibleSelection.insetBy(dx: -48, dy: -48)
-        } else {
-            damage = .null
-        }
+        let selection = state?.selection.flatMap { $0.width > 1 && $0.height > 1 ? $0 : nil }
         let hint = state?.hint ?? ""
-        if previousHint != hint {
-            damage = damage.union(CGRect(x: 0, y: 0, width: bounds.width, height: 56))
+        let preview = state?.preview
+        let marks = state?.marks ?? []
+        let cropSize = state?.cropSize
+        let geometryChanged = previousSelection != selection || previousCropSize != cropSize
+        if geometryChanged {
+            if let previousSelection { invalidate(previousSelection.insetBy(dx: -48, dy: -48)) }
+            if let selection { invalidate(selection.insetBy(dx: -48, dy: -48)) }
+            previousMarkBounds.removeAll()
+            previousDraftBounds = .null
         }
-        previousSelection = visibleSelection
+        if let selection, let cropSize {
+            func markBounds(_ mark: CaptureMark) -> CGRect {
+                Self.markBounds(mark, selection: selection, imageSize: cropSize)
+            }
+            if geometryChanged || previousMarks != marks {
+                let first = geometryChanged ? 0 : zip(previousMarks, marks).prefix { $0 == $1 }.count
+                let tail = geometryChanged ? 0 : zip(previousMarks.dropFirst(first).reversed(),
+                                                     marks.dropFirst(first).reversed()).prefix { $0 == $1 }.count
+                let before = previousMarkBounds.dropFirst(first).dropLast(tail)
+                let after = marks.indices.dropFirst(first).dropLast(tail).map { index in
+                    if !geometryChanged, previousMarks.indices.contains(index),
+                       case .text(let text, let origin, let size) = marks[index],
+                       case .text(text, let oldOrigin, size) = previousMarks[index] {
+                        let dx = (origin.x - oldOrigin.x) * selection.width / cropSize.width
+                        let dy = (oldOrigin.y - origin.y) * selection.height / cropSize.height
+                        return previousMarkBounds[index].offsetBy(dx: dx, dy: dy)
+                    }
+                    return markBounds(marks[index])
+                }
+                if !geometryChanged {
+                    before.forEach(invalidate)
+                    after.forEach(invalidate)
+                }
+                previousMarkBounds.replaceSubrange(first..<(previousMarkBounds.count - tail), with: after)
+            }
+            if !geometryChanged, previousPreview !== preview {
+                let old = previousPreview?.patches ?? []
+                let new = preview?.patches ?? []
+                let shared = zip(old, new).prefix { $0.image === $1.image }.count
+                for patch in old.dropFirst(shared) + new.dropFirst(shared) {
+                    invalidate(Self.viewRect(fromPixelRect: patch.rect, selection: selection, imageSize: cropSize)
+                        .insetBy(dx: -1, dy: -1))
+                }
+            }
+            if let strokeSegment {
+                let damage = markBounds(strokeSegment)
+                previousDraftBounds = previousDraftBounds.union(damage)
+                invalidate(damage)
+            } else {
+                let next = state?.draft.map(markBounds) ?? .null
+                if next != previousDraftBounds || state?.draft != nil {
+                    invalidate(previousDraftBounds)
+                    invalidate(next)
+                }
+                previousDraftBounds = next
+            }
+        }
+        if previousHint != hint {
+            invalidate(CGRect(x: 0, y: 0, width: bounds.width, height: 56))
+        }
+        previousSelection = selection
+        previousCropSize = cropSize
         previousHint = hint
-        if !damage.isNull { annotationView.setNeedsDisplay(damage.intersection(bounds)) }
+        previousMarks = marks
+        previousPreview = preview
+    }
+
+    private func invalidate(_ rect: CGRect) {
+        let damage = rect.integral.intersection(bounds)
+        if !damage.isNull && !damage.isEmpty { annotationView.setNeedsDisplay(damage) }
     }
 
     private func updateCanvasLayers(state suppliedState: CaptureCanvasState? = nil) {
@@ -143,40 +205,44 @@ final class CaptureOverlayView: NSView {
         dimmingLayer.path = path
     }
 
-    fileprivate func drawAnnotations(in _: NSRect) {
+    fileprivate func drawAnnotations(in dirty: NSRect) {
         guard let state = session?.canvasState(for: displayID) else { return }
         if let selection = state.selection, selection.width > 1, selection.height > 1 {
-            if let preview = state.preview, let cropSize = state.cropSize {
+            if let preview = state.preview, let cropSize = state.cropSize, dirty.intersects(selection) {
                 NSGraphicsContext.current?.saveGraphicsState()
                 NSBezierPath(rect: selection).addClip()
-                let mask = NSBezierPath()
-                for mark in state.marks {
-                    guard case .mosaic(let rect) = mark else { continue }
-                    mask.appendRect(Self.viewRect(fromPixelRect: rect, selection: selection, imageSize: cropSize))
-                }
-                mask.windingRule = .nonZero
-                mask.addClip()
                 NSGraphicsContext.current?.imageInterpolation = .none
-                drawImage(preview, in: selection)
+                for patch in preview.patches {
+                    let rect = Self.viewRect(fromPixelRect: patch.rect, selection: selection, imageSize: cropSize)
+                    if rect.intersects(dirty) { drawImage(patch.image, in: rect) }
+                }
                 NSGraphicsContext.current?.restoreGraphicsState()
             }
 
-            NSColor.white.setStroke()
-            let border = NSBezierPath(rect: selection.insetBy(dx: 0.5, dy: 0.5))
-            border.lineWidth = 1
-            border.stroke()
+            if dirty.intersects(selection) {
+                NSColor.white.setStroke()
+                let border = NSBezierPath(rect: selection.insetBy(dx: 0.5, dy: 0.5))
+                border.lineWidth = 1
+                border.stroke()
+            }
 
             if let cropSize = state.cropSize {
-                for mark in state.marks {
-                    drawMark(mark, selection: selection, imageSize: cropSize, drafting: false)
+                for (index, mark) in state.marks.enumerated() {
+                    let region = previousMarkBounds.indices.contains(index) ? previousMarkBounds[index]
+                        : Self.markBounds(mark, selection: selection, imageSize: cropSize)
+                    if dirty.intersects(region) {
+                        drawMark(mark, selection: selection, imageSize: cropSize, drafting: false)
+                    }
                 }
-                if let draft = state.draft {
+                if let draft = state.draft, dirty.intersects(previousDraftBounds) {
                     drawMark(draft, selection: selection, imageSize: cropSize, drafting: true)
                 }
             }
-            drawSizeLabel(for: selection, preview: state.preview, cropSize: state.cropSize, background: state.background)
+            if dirty.intersects(selection.insetBy(dx: -8, dy: -40)) {
+                drawSizeLabel(for: selection, cropSize: state.cropSize, background: state.background)
+            }
         }
-        drawHint(state.hint)
+        if dirty.minY < 56 { drawHint(state.hint) }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -200,7 +266,7 @@ final class CaptureOverlayView: NSView {
         NSImage(cgImage: image, size: rect.size).draw(
             in: rect,
             from: .zero,
-            operation: .sourceOver,
+            operation: .copy,
             fraction: 1
         )
     }
@@ -269,11 +335,9 @@ final class CaptureOverlayView: NSView {
         }
     }
 
-    private func drawSizeLabel(for selection: CGRect, preview: CGImage?, cropSize: CGSize?, background: CGImage) {
+    private func drawSizeLabel(for selection: CGRect, cropSize: CGSize?, background: CGImage) {
         let pixelSize: CGSize
-        if let preview {
-            pixelSize = CGSize(width: preview.width, height: preview.height)
-        } else if let cropSize {
+        if let cropSize {
             pixelSize = cropSize
         } else {
             let pixels = CaptureGeometry.cropPixels(
@@ -321,6 +385,32 @@ final class CaptureOverlayView: NSView {
         NSColor.black.withAlphaComponent(0.72).setFill()
         NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8).fill()
         text.draw(at: NSPoint(x: rect.minX + 12, y: rect.minY + 5), withAttributes: attributes)
+    }
+
+    static func markBounds(_ mark: CaptureMark, selection: CGRect, imageSize: CGSize) -> CGRect {
+        func point(_ pixel: CGPoint) -> CGPoint {
+            CaptureGeometry.viewPoint(fromCropPixel: pixel, selection: selection, imageSize: imageSize)
+        }
+        func extent(_ points: [CGPoint], padding: CGFloat) -> CGRect {
+            points.reduce(CGRect.null) { $0.union(CGRect(origin: point($1), size: .zero)) }
+                .insetBy(dx: -padding, dy: -padding)
+        }
+        switch mark {
+        case .arrow(let start, let end):
+            return extent([start, end], padding: 14)
+        case .box(let rect), .mosaic(let rect):
+            return viewRect(fromPixelRect: rect, selection: selection, imageSize: imageSize).insetBy(dx: -3, dy: -3)
+        case .stroke(let points, let width, _):
+            return extent(points, padding: max(1, width * selection.height / max(imageSize.height, 1)) / 2 + 2)
+        case .text(let string, let origin, let fontSize):
+            let topLeft = point(origin)
+            let pointSize = max(12, fontSize * selection.height / max(imageSize.height, 1))
+            let font = NSFont.systemFont(ofSize: pointSize, weight: .semibold)
+            let text = string.trimmingCharacters(in: .whitespacesAndNewlines) as NSString
+            let size = text.size(withAttributes: [.font: font])
+            return CGRect(x: topLeft.x, y: topLeft.y - font.ascender, width: size.width, height: size.height)
+                .insetBy(dx: -pointSize, dy: -pointSize)
+        }
     }
 
     private static func viewRect(fromPixelRect rect: CGRect, selection: CGRect, imageSize: CGSize) -> CGRect {

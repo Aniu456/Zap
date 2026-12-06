@@ -21,12 +21,9 @@ enum AppIconArtwork {
 
     /// Settings header image. Prefers the imageset, then a rasterized bundle icon.
     /// Never returns the raw Dock placeholder.
-    static func image() -> NSImage {
-        if let bundled = bundledImage() {
-            return bundled
-        }
-        return rasterizedBundleIcon()
-    }
+    private static let cachedImage = bundledImage() ?? rasterizedBundleIcon()
+
+    static func image() -> NSImage { cachedImage }
 
     static func install() {
         // Hand the About panel its own image. The settings header keeps the

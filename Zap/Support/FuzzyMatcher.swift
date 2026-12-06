@@ -1,6 +1,6 @@
 import Foundation
 
-struct FuzzyMatch: Equatable {
+struct FuzzyMatch: Equatable, Sendable {
     var score: Int
     var indices: [Int]
 }
@@ -12,11 +12,14 @@ enum FuzzyMatcher {
         match(query: PreparedQuery(query), candidate: candidate)
     }
 
-    struct PreparedQuery {
-        fileprivate let characters: [Character]
+    struct PreparedQuery: Sendable {
+        let characters: [Character]
+        fileprivate let asciiBits: [UInt8]?
 
         init(_ text: String) {
             characters = FuzzyMatcher.fold(text, dropWhitespace: true)
+            let bits = characters.compactMap(\.asciiValue)
+            asciiBits = bits.count == characters.count ? bits : nil
         }
     }
 
@@ -24,14 +27,32 @@ enum FuzzyMatcher {
     /// missing query character. Transpositions cannot introduce a character.
     struct Alphabet: Sendable {
         private let letters: Set<Character>
+        private let ascii: (low: UInt64, high: UInt64)
 
         init(_ text: String) {
             letters = Set(Set(text).map { FuzzyMatcher.foldCharacter($0) })
+            var low: UInt64 = 0
+            var high: UInt64 = 0
+            for byte in letters.compactMap(\.asciiValue) {
+                if byte < 64 { low |= 1 << byte }
+                else { high |= 1 << (byte - 64) }
+            }
+            ascii = (low, high)
         }
 
         func mayMatch(_ query: PreparedQuery) -> Bool {
             let budget = FuzzyMatcher.allowedEdits(query.characters.count)
             var missing = 0
+            if let bytes = query.asciiBits {
+                for byte in bytes {
+                    let word = byte < 64 ? ascii.low : ascii.high
+                    if word & (1 << (byte & 63)) == 0 {
+                        missing += 1
+                        if missing > budget { return false }
+                    }
+                }
+                return true
+            }
             for letter in query.characters where !letters.contains(letter) {
                 missing += 1
                 if missing > budget { return false }
@@ -40,26 +61,122 @@ enum FuzzyMatcher {
         }
     }
 
+    struct PrefixState: Sendable {
+        fileprivate var exact: SubsequenceState?
+        fileprivate var typo: TypoState?
+    }
+
+    fileprivate struct SubsequenceState: Sendable {
+        var indices: [Int] = []
+        var score = 0
+        var run = 0
+    }
+
+    fileprivate struct TypoState: Sendable {
+        var row: [Int]
+        var prior: [Int]
+        var length = 0
+    }
+
     /// Short, stable launcher names are reused on every keystroke.
     struct PreparedCandidate: Sendable {
         let text: String
-        private let count: Int
+        private let folded: [Character]
+        private let starts: [Int]
         private let alphabet: Alphabet
         private let compact: [Character]
 
         init(_ text: String) {
             self.text = text
-            count = text.count
+            let characters = Array(text)
+            folded = characters.map(FuzzyMatcher.foldCharacter)
+            starts = characters.indices.map { index in
+                if index == 0 { return 18 }
+                return FuzzyMatcher.isBoundary(after: characters[index - 1], next: characters[index]) ? 12 : 0
+            }
             alphabet = Alphabet(text)
-            compact = text.map(FuzzyMatcher.foldCharacter).filter { !$0.isWhitespace }
+            compact = folded.filter { !$0.isWhitespace }
         }
 
-        func match(_ query: PreparedQuery) -> FuzzyMatch? {
-            guard !query.characters.isEmpty else { return FuzzyMatch(score: 0, indices: []) }
-            guard query.characters.count <= count + FuzzyMatcher.allowedEdits(query.characters.count),
-                  alphabet.mayMatch(query) else { return nil }
-            return FuzzyMatcher.subsequenceMatch(query: query.characters, candidate: text, count: count)
-                ?? FuzzyMatcher.typoMatch(query: query.characters, compact: compact)
+        func match(_ query: PreparedQuery, extending prefix: PrefixState?) -> (FuzzyMatch?, PrefixState) {
+            var state = prefix ?? PrefixState(exact: SubsequenceState())
+            let letters = query.characters
+            let budget = FuzzyMatcher.allowedEdits(letters.count)
+            guard budget > 0 || state.exact != nil else { return (nil, state) }
+            guard letters.count <= folded.count + budget, alphabet.mayMatch(query) else {
+                state.exact = nil
+                return (nil, state)
+            }
+            if let exact = extend(state.exact, with: letters) {
+                state.exact = exact
+                let bonus: Int
+                if letters.count == folded.count { bonus = 48 }
+                else if let first = exact.indices.first, let last = exact.indices.last, last - first + 1 == letters.count {
+                    bonus = 16
+                } else { bonus = 0 }
+                let score = letters.isEmpty ? 0 : exact.score + bonus + max(0, 28 - folded.count)
+                return (FuzzyMatch(score: score, indices: exact.indices), state)
+            }
+            state.exact = nil
+            guard budget > 0, !compact.isEmpty, letters.count <= compact.count + budget else { return (nil, state) }
+            // A whole-name match keeps its original scoring. Its band is
+            // narrow, so only the substring rows need to live in the cache.
+            let direct = FuzzyMatcher.editDistance(letters, compact, limit: budget)
+            let distance: Int
+            if compact.count <= letters.count || direct <= budget {
+                distance = direct
+            } else {
+                let typo = extend(state.typo, with: letters)
+                state.typo = typo
+                distance = typo.row.min() ?? budget + 1
+            }
+            return (FuzzyMatcher.typoScore(distance: distance, limit: budget,
+                                           queryCount: letters.count, candidateCount: compact.count), state)
+        }
+
+        private func extend(_ prefix: SubsequenceState?, with query: [Character]) -> SubsequenceState? {
+            guard var state = prefix else { return nil }
+            var last = state.indices.last ?? -2
+            for letter in query.dropFirst(state.indices.count) {
+                guard let index = folded.dropFirst(max(0, last + 1)).firstIndex(of: letter) else { return nil }
+                var gain = 2 + starts[index]
+                if last == index - 1 {
+                    state.run += 1
+                    gain += 8 + state.run * 2
+                } else {
+                    state.run = 0
+                    if last >= 0 { gain -= min(6, index - last - 1) }
+                }
+                state.score += gain
+                state.indices.append(index)
+                last = index
+            }
+            return state
+        }
+
+        private func extend(_ prefix: TypoState?, with query: [Character]) -> TypoState {
+            var state = prefix ?? TypoState(row: Array(repeating: 0, count: compact.count + 1), prior: [])
+            for i in state.length..<query.count {
+                let next = distanceRow(query, i: i, previous: state.row, prior: state.prior)
+                state.prior = state.row
+                state.row = next
+            }
+            state.length = query.count
+            return state
+        }
+
+        private func distanceRow(_ query: [Character], i: Int, previous: [Int], prior: [Int]) -> [Int] {
+            var row = [i + 1]
+            row.reserveCapacity(compact.count + 1)
+            for j in compact.indices {
+                let cost = query[i] == compact[j] ? 0 : 1
+                var distance = min(previous[j + 1] + 1, row[j] + 1, previous[j] + cost)
+                if i > 0, j > 0, query[i] == compact[j - 1], query[i - 1] == compact[j] {
+                    distance = min(distance, prior[j - 1] + 1)
+                }
+                row.append(distance)
+            }
+            return row
         }
     }
 
@@ -130,12 +247,16 @@ enum FuzzyMatcher {
         guard limit > 0 else { return nil }
         guard !compact.isEmpty, query.count <= compact.count + limit else { return nil }
         let distance = bestDistance(query: query, candidate: compact, limit: limit)
+        return typoScore(distance: distance, limit: limit, queryCount: query.count, candidateCount: compact.count)
+    }
+
+    private static func typoScore(distance: Int, limit: Int, queryCount: Int, candidateCount: Int) -> FuzzyMatch? {
         guard distance <= limit else { return nil }
         var score = 70 - distance * 22
-        if abs(compact.count - query.count) <= distance {
+        if abs(candidateCount - queryCount) <= distance {
             score += 28
         }
-        score += max(0, 16 - compact.count)
+        score += max(0, 16 - candidateCount)
         return FuzzyMatch(score: max(1, score), indices: [])
     }
 

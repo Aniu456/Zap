@@ -126,7 +126,7 @@ final class PinWindowController: NSObject, NSMenuDelegate {
     @objc private func redoEdit() { edit().redo() }
     @objc private func copyPin() {
         if let editor { editor.commit(pin: false); return }
-        if let image = snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+        if let image = snapshot.rendered ?? snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
             ClipboardStore.shared.copyPin(image)
         }
     }
@@ -134,7 +134,7 @@ final class PinWindowController: NSObject, NSMenuDelegate {
     @objc private func savePin() {
         if let editor { editor.saveToFile(); return }
         guard let url = CaptureSession.presentSavePanel(fileName: CaptureSession.defaultFileName()),
-              let image = snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
+              let image = snapshot.rendered ?? snapshot.image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return }
         PendingFileOperations.shared.start {
             do { _ = try await CaptureRenderer.exportPNG(image, to: url) }
             catch { NSApp.presentError(error) }

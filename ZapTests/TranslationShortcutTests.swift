@@ -205,3 +205,64 @@ final class TranslationShortcutTests: XCTestCase {
         )
     }
 }
+
+
+@available(macOS 15, *)
+@MainActor
+final class TranslationRequestReuseTests: XCTestCase {
+    func testDuplicateSubmissionsShareWorkAndDirectionSeparatesCachedResults() async throws {
+        var statusChecks = 0
+        let engine = TranslationEngine { _, _ in
+            statusChecks += 1
+            return .installed
+        }
+        let fromEnglish = TranslationRoute.translate(from: "en", to: "zh-Hans")
+        let toEnglish = TranslationRoute.translate(from: "zh-Hans", to: "en")
+        let source = "test"
+        engine.submit(text: source, route: fromEnglish, pair: .default)
+        engine.submit(text: source, route: fromEnglish, pair: .default)
+        try await waitUntilRunning(engine)
+
+        var calls = 0
+        let first = Task {
+            await engine.perform(translate: { text in
+                calls += 1
+                try await Task.sleep(for: .milliseconds(30))
+                XCTAssertEqual(text, source)
+                return "测试"
+            })
+        }
+        for _ in 0..<100 where calls == 0 { await Task.yield() }
+        XCTAssertEqual(calls, 1)
+        let duplicate = Task {
+            engine.submit(text: source, route: fromEnglish, pair: .default)
+            await engine.perform(translate: { _ in
+                calls += 1
+                return "unexpected"
+            })
+        }
+        await first.value
+        await duplicate.value
+        XCTAssertEqual(engine.phase, .result("测试"))
+        XCTAssertEqual(statusChecks, 1)
+        XCTAssertEqual(calls, 1)
+
+        engine.submit(text: source, route: fromEnglish, pair: .default)
+        XCTAssertEqual(engine.phase, .result("测试"))
+        XCTAssertEqual(statusChecks, 1)
+        engine.submit(text: source, route: toEnglish, pair: .default)
+        try await waitUntilRunning(engine)
+        await engine.perform(translate: { _ in "different direction" })
+        XCTAssertEqual(engine.phase, .result("different direction"))
+        XCTAssertEqual(statusChecks, 2)
+        engine.submit(text: source, route: fromEnglish, pair: .default)
+        XCTAssertEqual(engine.phase, .result("测试"))
+    }
+
+    private func waitUntilRunning(_ engine: TranslationEngine) async throws {
+        for _ in 0..<100 where engine.phase == .checking {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertEqual(engine.phase, .running)
+    }
+}

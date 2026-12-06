@@ -18,6 +18,7 @@ final class PaletteController: ObservableObject {
     @Published var query: String = "" {
         didSet {
             guard query != oldValue else { return }
+            InteractionActivity.mark()
             pendingCommit?.cancel()
             resetLauncherInput()
             selectedIndex = 0
@@ -92,6 +93,7 @@ final class PaletteController: ObservableObject {
     }
 
     func show(_ mode: PaletteMode) {
+        InteractionActivity.mark()
         resetLauncherInput()
         launcher.search("")
         lastHoverLocation = NSEvent.mouseLocation
@@ -117,12 +119,12 @@ final class PaletteController: ObservableObject {
         panel.orderFrontRegardless()
         installKeyMonitor()
         installClickMonitor()
-        if mode == .launcher { launcher.refreshIfStale() }
         // makeKey on the same turn as installing the hosting view throws on newer AppKit.
         DispatchQueue.main.async { [weak self] in
             guard self?.isPresented == true else { return }
             panel.makeKey()
             panel.focusSearch()
+            if self?.mode == .launcher { self?.launcher.refreshIfStale() }
         }
     }
 

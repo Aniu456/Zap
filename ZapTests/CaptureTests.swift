@@ -356,6 +356,29 @@ final class CaptureRendererOrientationTests: XCTestCase {
         XCTAssertGreaterThan(bottomLeft!.1, 180)
     }
 
+    func testOverlappingMosaicPatchesMatchExportPixels() throws {
+        let base = makeImage(width: 33, height: 24) { x, y in (UInt8(x * 7), UInt8(y * 9), 20, 255) }
+        let rects = [CGRect(x: 3, y: 2, width: 19, height: 13),
+                     CGRect(x: 11, y: 7, width: 15, height: 15)]
+        let export = try XCTUnwrap(CaptureRenderer.render(base: base, marks: rects.map(CaptureMark.mosaic)))
+        var patches: [CaptureRenderer.MosaicPatch] = []
+        for rect in rects {
+            patches.append(try XCTUnwrap(CaptureRenderer.mosaicPatch(base: base, rect: rect, after: patches)))
+        }
+        for y in 0..<base.height {
+            for x in 0..<base.width {
+                let point = CGPoint(x: x, y: y)
+                let patch = patches.last { $0.rect.contains(point) }
+                let actual = patch.map {
+                    sample($0.image, x: x - Int($0.rect.minX), yFromTop: y - Int($0.rect.minY))
+                } ?? sample(base, x: x, yFromTop: y)
+                let expected = sample(export, x: x, yFromTop: y)
+                XCTAssertEqual(actual.map { [$0.0, $0.1, $0.2, $0.3] },
+                               expected.map { [$0.0, $0.1, $0.2, $0.3] })
+            }
+        }
+    }
+
     private func makeImage(width: Int, height: Int, fill: (Int, Int) -> (UInt8, UInt8, UInt8, UInt8)) -> CGImage {
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         for y in 0..<height {

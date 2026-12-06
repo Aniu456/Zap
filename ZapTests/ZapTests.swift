@@ -259,8 +259,8 @@ final class ClipboardPersistenceTests: XCTestCase {
         let saved = expectation(description: "Scheduled history save")
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
             do {
-                let data = try Data(contentsOf: directory.appendingPathComponent("history.json"))
-                XCTAssertEqual(try JSONDecoder().decode([ClipboardItem].self, from: data), [latest])
+                let persisted = try ClipboardHistoryDatabase.read(in: directory)
+                XCTAssertEqual(persisted, [latest])
             } catch {
                 XCTFail("Scheduled write failed: \(error)")
             }
@@ -291,7 +291,7 @@ final class ClipboardPersistenceTests: XCTestCase {
         writer.schedule(items: [old], directory: directory)
         writer.schedule(items: [kept], directory: directory)
         XCTAssertTrue(writer.flush())
-        let saved = try JSONDecoder().decode([ClipboardItem].self, from: Data(contentsOf: directory.appendingPathComponent("history.json")))
+        let saved = try ClipboardHistoryDatabase.read(in: directory)
         XCTAssertEqual(saved, [kept])
         XCTAssertFalse(FileManager.default.fileExists(atPath: images.appendingPathComponent("old.png").path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: images.appendingPathComponent("kept.png").path))
@@ -306,7 +306,7 @@ final class ClipboardPersistenceTests: XCTestCase {
         XCTAssertFalse(writer.flush())
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         XCTAssertTrue(writer.flush())
-        let saved = try JSONDecoder().decode([ClipboardItem].self, from: Data(contentsOf: directory.appendingPathComponent("history.json")))
+        let saved = try ClipboardHistoryDatabase.read(in: directory)
         XCTAssertEqual(saved, [latest])
     }
 

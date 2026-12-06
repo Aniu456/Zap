@@ -17,8 +17,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         let window = ensureWindow()
         window.center()
         window.makeKeyAndOrderFront(nil)
-        AccessibilityPermission.shared.refresh()
-        ScreenRecordingPermission.shared.refresh()
+        Task {
+            await InteractionActivity.waitForQuiet()
+            guard window.isVisible else { return }
+            AccessibilityPermission.shared.refresh()
+            ScreenRecordingPermission.shared.refresh()
+        }
         if permissionTimer == nil {
             let timer = Timer(timeInterval: 1, repeats: true) { _ in
                 MainActor.assumeIsolated {
@@ -27,7 +31,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
                 }
             }
             timer.tolerance = 0.25
-            RunLoop.main.add(timer, forMode: .common)
+            RunLoop.main.add(timer, forMode: .default)
             permissionTimer = timer
         }
     }

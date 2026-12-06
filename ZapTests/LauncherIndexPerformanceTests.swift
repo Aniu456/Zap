@@ -41,7 +41,7 @@ final class LauncherIndexPerformanceTests: XCTestCase {
         let index = AppIndex()
         let apps = catalog(100)
         await index.installCatalog(apps)
-        for query in ["项目", "xiangmu", "Xocde", "Bundle", "Utility 3", "xyz", "项目"] {
+        for query in ["x", "xc", "xco", "xcod", "xcode", "xc", "xoc", "Xocde", "项", "项目", "x", "xi", "xia", "xiangmu", "Bundle", "Bundlex1", "Utility 3", "xyz", "项目"] {
             index.search(query)
             await index.waitForResults()
             let expected = reference(apps, query)
@@ -54,6 +54,26 @@ final class LauncherIndexPerformanceTests: XCTestCase {
         XCTAssertTrue(index.visibleRows.isEmpty)
         index.search("")
         XCTAssertEqual(index.visibleRows.map(\.app), remaining)
+    }
+
+    func testThirdCharacterAddsCandidatesExcludedByThePrefix() async {
+        let exact = LaunchableApp(name: "Xcode", bundleName: nil,
+                                  path: "/Fixture/Xcode.app", bundleIdentifier: nil)
+        let typo = LaunchableApp(name: "XO Notes", bundleName: nil,
+                                 path: "/Fixture/XO Notes.app", bundleIdentifier: nil)
+        let index = AppIndex()
+        await index.installCatalog([exact, typo])
+
+        index.search("x")
+        await index.waitForResults()
+        XCTAssertEqual(Set(index.visibleRows.map(\.id)), [exact.id, typo.id])
+        index.search("xc")
+        await index.waitForResults()
+        XCTAssertEqual(index.visibleRows.map(\.id), [exact.id])
+        index.search("xco")
+        await index.waitForResults()
+        XCTAssertEqual(index.visibleRows.map(\.id), [exact.id, typo.id])
+        XCTAssertEqual(index.visibleRows.map(\.match.indices), [[0, 1, 2], []])
     }
 
     func testSavedAliasesRoundTripAndLegacySnapshotFallback() async throws {

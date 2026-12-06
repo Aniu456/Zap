@@ -12,10 +12,14 @@ struct RankedClip: Identifiable {
 
 private final class ClipboardSearchText {
     let text: String
+    let originalText: String?
+    let kind: ClipboardItem.Kind
     let characterCount: Int
     let alphabet: FuzzyMatcher.Alphabet?
 
     init(_ item: ClipboardItem) {
+        originalText = item.text
+        kind = item.kind
         text = item.searchableText
         characterCount = text.count
         // Short titles are cheaper to scan directly.
@@ -30,15 +34,21 @@ final class ClipboardStore: ObservableObject {
     @Published private(set) var items: [ClipboardItem] = [] {
         didSet {
             cachedRanking = nil
-            retainSearchTexts(from: oldValue)
-            if !searchQuery.isEmpty { startSearch() }
+            if !searchQuery.isEmpty { updateSearch(from: oldValue) }
         }
     }
 
     @Published private(set) var pasteboardItemID: UUID?
     private var indexingImages = false
     private var failedOCRFiles = Set<String>()
+    private let recognizedImages: NSCache<NSString, NSString> = {
+        let cache = NSCache<NSString, NSString>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 1024 * 1024
+        return cache
+    }()
     private let pasteboard: NSPasteboard
+    private let recognizeImage: @Sendable (URL) async -> String?
     private var selectedChangeCount: Int?
     private var sources: [String: (name: String, icon: NSImage)] = [:]
 
@@ -70,9 +80,11 @@ final class ClipboardStore: ObservableObject {
     /// Kept alive while their items are on the pasteboard.
     private var pasteProviders: [PasteDataProvider] = []
 
-    init(directory: URL? = nil, pasteboard: NSPasteboard = .general) {
+    init(directory: URL? = nil, pasteboard: NSPasteboard = .general,
+         recognizeImage: @escaping @Sendable (URL) async -> String? = { await ClipboardStore.recognizeText(at: $0) }) {
         self.pasteboard = pasteboard
         self.directory = directory
+        self.recognizeImage = recognizeImage
         thumbnails.countLimit = 200
         thumbnails.totalCostLimit = 8 * 1024 * 1024
     }
@@ -105,7 +117,7 @@ final class ClipboardStore: ObservableObject {
         }
     }
 
-    /// Reads `history.json`, then drops oldest unpinned rows that exceed either cap and saves.
+    /// Reads persisted history and saves any changes needed to enforce its limits.
     func load(from directory: URL) {
         guard persistence.flush() else { return }
         self.directory = directory
@@ -129,28 +141,26 @@ final class ClipboardStore: ObservableObject {
     var pendingWork: Task<Void, Never>? { pendingInput }
 
     func startLoading() {
-        discardPasteFiles(includingStale: true)
+        let staleBefore = Date()
         enqueueInput {
             let root = self.directory
-            let loaded = await Task.detached(priority: .userInitiated) {
+            let loaded = await Task.detached(priority: .utility) {
                 guard let directory = try? root ?? Self.prepareDirectories() else { return nil as (URL, HistoryUpdate)? }
                 return (directory, Self.readHistory(in: directory))
             }.value
             guard let (directory, history) = loaded else { return }
             self.directory = directory
-            self.installHistory(history)
+            self.installHistory(history, flushEvictions: false)
+            Task {
+                await InteractionActivity.waitForQuiet()
+                await Task.detached(priority: .background) { Self.removeStalePasteFiles(before: staleBefore) }.value
+            }
         }
     }
 
     private nonisolated static func readHistory(in directory: URL) -> HistoryUpdate {
-        let url = directory.appendingPathComponent("history.json")
         do {
-            let decoded: [ClipboardItem]
-            do {
-                decoded = try JSONDecoder().decode([ClipboardItem].self, from: Data(contentsOf: url))
-            } catch CocoaError.fileReadNoSuchFile {
-                decoded = []
-            }
+            let decoded = try ClipboardHistoryDatabase.read(in: directory)
             removeOrphanedImages(in: directory, referencedBy: decoded)
             return ClipboardHistory.applyingLimits(decoded)
         } catch {
@@ -158,13 +168,13 @@ final class ClipboardStore: ObservableObject {
         }
     }
 
-    private func installHistory(_ update: HistoryUpdate) {
+    private func installHistory(_ update: HistoryUpdate, flushEvictions: Bool = true) {
         items = update.items
         indexImages()
         guard !update.removed.isEmpty else { return }
         deleteFiles(for: update.removed)
         save()
-        _ = flush()
+        if flushEvictions { _ = flush() }
     }
 
     private nonisolated static func removeOrphanedImages(in directory: URL, referencedBy history: [ClipboardItem]) {
@@ -311,22 +321,9 @@ final class ClipboardStore: ObservableObject {
         return cache
     }
 
-    private func retainSearchTexts(from previousItems: [ClipboardItem]) {
-        guard let previousCache = searchTexts else { return }
-        // In-flight searches may still write into their snapshot's cache.
-        // Give the new snapshot its own cache containing only unchanged text.
-        let previous = Dictionary(previousItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let next = Self.makeSearchCache()
-        for item in items {
-            let key = item.id as NSUUID
-            guard let cached = previousCache.object(forKey: key),
-                  let old = previous[item.id], old.kind == item.kind, old.text == item.text else { continue }
-            next.setObject(cached, forKey: key, cost: cached.text.utf8.count)
-        }
-        searchTexts = next
-    }
     private var searchQuery = ""
     private(set) var searchTask: Task<Void, Never>?
+    private var searchWorker: Task<[RankedClip], Never>?
     private var searchVersion = 0
     @Published private var searchRows: [RankedClip] = []
 
@@ -337,27 +334,53 @@ final class ClipboardStore: ObservableObject {
     func search(_ query: String) {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed != searchQuery else { return }
+        searchWorker?.cancel()
+        searchWorker = nil
+        searchTask?.cancel()
+        searchTask = nil
         searchQuery = trimmed
         searchRows = []
-        startSearch()
+        if !trimmed.isEmpty { startSearch(changed: items) }
     }
 
-    private func startSearch() {
-        searchTask?.cancel()
+    private func updateSearch(from oldItems: [ClipboardItem]) {
+        let previous = Dictionary(oldItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let changed = items.filter { item in
+            guard let old = previous[item.id] else { return true }
+            return old.kind != item.kind || old.text != item.text || old.recognizedText != item.recognizedText
+        }
+        let invalidated = Set(changed.map(\.id))
+        searchRows = currentRows(from: searchRows.filter { !invalidated.contains($0.id) })
+        if !changed.isEmpty { startSearch(changed: changed) }
+    }
+
+    private func startSearch(changed: [ClipboardItem]) {
         searchVersion &+= 1
-        guard !searchQuery.isEmpty else { searchTask = nil; return }
         let version = searchVersion
-        searchTask = Task.detached(priority: .userInitiated) { [weak self, items, searchQuery, searchTexts = searchCache()] in
-            let rows = Self.computeRanking(items, matching: searchQuery, cache: searchTexts)
-            guard !Task.isCancelled else { return }
-            await self?.publishSearch(rows, version: version)
+        let previous = searchWorker
+        let baseline = searchRows
+        let worker = Task.detached(priority: .userInitiated) { [query = searchQuery, cache = searchCache()] in
+            let prior = await previous?.value ?? baseline
+            guard !Task.isCancelled else { return [] as [RankedClip] }
+            let changedIDs = Set(changed.map(\.id))
+            return prior.filter { !changedIDs.contains($0.id) }
+                + Self.computeRanking(changed, matching: query, cache: cache)
+        }
+        searchWorker = worker
+        searchTask = Task { [weak self] in
+            let rows = await worker.value
+            guard let self, !Task.isCancelled, version == searchVersion else { return }
+            searchRows = currentRows(from: rows)
+            searchWorker = nil
+            searchTask = nil
         }
     }
 
-    private func publishSearch(_ rows: [RankedClip], version: Int) {
-        guard version == searchVersion else { return }
-        searchRows = rows
-        searchTask = nil
+    private func currentRows(from rows: [RankedClip]) -> [RankedClip] {
+        let matches = Dictionary(rows.map { ($0.id, $0.match) }, uniquingKeysWith: { first, _ in first })
+        return items.compactMap { item in
+            matches[item.id].map { RankedClip(item: item, match: $0) }
+        }.sorted(by: Self.precedes)
     }
 
     func ranked(matching query: String) -> [RankedClip] {
@@ -382,7 +405,7 @@ final class ClipboardStore: ObservableObject {
             guard !Task.isCancelled else { return nil }
             let key = item.id as NSUUID
             let candidate: ClipboardSearchText
-            if let cached = cache.object(forKey: key) {
+            if let cached = cache.object(forKey: key), cached.kind == item.kind, cached.originalText == item.text {
                 candidate = cached
             } else {
                 candidate = ClipboardSearchText(item)
@@ -394,24 +417,18 @@ final class ClipboardStore: ObservableObject {
             guard let match = match ?? (ocrHit ? FuzzyMatch(score: 1, indices: []) : nil) else { return nil }
             return RankedClip(item: item, match: match)
         }
-        .sorted { lhs, rhs in
-            if lhs.match.score != rhs.match.score { return lhs.match.score > rhs.match.score }
-            if (lhs.item.pinnedAt != nil) != (rhs.item.pinnedAt != nil) {
-                return lhs.item.pinnedAt != nil
-            }
-            return lhs.item.createdAt > rhs.item.createdAt
-        }
+        .sorted(by: precedes)
+    }
+
+    private nonisolated static func precedes(_ lhs: RankedClip, _ rhs: RankedClip) -> Bool {
+        if lhs.match.score != rhs.match.score { return lhs.match.score > rhs.match.score }
+        if (lhs.item.pinnedAt != nil) != (rhs.item.pinnedAt != nil) { return lhs.item.pinnedAt != nil }
+        return lhs.item.createdAt > rhs.item.createdAt
     }
 
     nonisolated static func decodePreview(url: URL, pixels: Int) async -> CGImage? {
-        guard pixels > 0, let source = CGImageSourceCreateWithURL(url as CFURL,
-            [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: pixels,
-            kCGImageSourceShouldCacheImmediately: true
-        ] as CFDictionary)
+        guard !Task.isCancelled, pixels > 0 else { return nil }
+        return await ClipboardPreviewCache.shared.image(url: url, pixels: pixels)
     }
 
     /// List rows decode on a worker; completing one icon only refreshes that row's icon.
@@ -523,15 +540,41 @@ final class ClipboardStore: ObservableObject {
     /// moves on (another paste from here, or a new copy anywhere), at launch, and at quit.
     func discardPasteFiles(includingStale: Bool = false) {
         pasteProviders.removeAll()
-        if pasteFolder != nil || includingStale {
+        if includingStale {
             try? FileManager.default.removeItem(at: Self.pasteRoot)
+        } else if let folder = pasteFolder {
+            let retired = Self.pasteRoot.deletingLastPathComponent()
+                .appendingPathComponent(Self.retiredPastePrefix + folder.lastPathComponent)
+            do {
+                // Retire the old paths immediately. Directory traversal and unlinking
+                // can run later, independent of a new clipboard batch.
+                try FileManager.default.moveItem(at: Self.pasteRoot, to: retired)
+                Task.detached(priority: .background) { try? FileManager.default.removeItem(at: retired) }
+            } catch CocoaError.fileNoSuchFile {
+            } catch {
+                try? FileManager.default.removeItem(at: Self.pasteRoot)
+            }
         }
         pasteFolder = nil
         pasteImageCount = 0
     }
 
-    static var pasteRoot: URL {
+    nonisolated static var pasteRoot: URL {
         FileManager.default.temporaryDirectory.appendingPathComponent("ZapPaste", isDirectory: true)
+    }
+
+    private nonisolated static let retiredPastePrefix = "ZapPaste-retired-"
+
+    private nonisolated static func removeStalePasteFiles(before cutoff: Date) {
+        let keys: [URLResourceKey] = [.creationDateKey]
+        let batches = (try? FileManager.default.contentsOfDirectory(at: pasteRoot, includingPropertiesForKeys: keys)) ?? []
+        let temporary = pasteRoot.deletingLastPathComponent()
+        let retired = (try? FileManager.default.contentsOfDirectory(at: temporary, includingPropertiesForKeys: keys)) ?? []
+        for file in batches + retired.filter({ $0.lastPathComponent.hasPrefix(retiredPastePrefix) }) {
+            if let created = try? file.resourceValues(forKeys: Set(keys)).creationDate, created < cutoff {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
     }
 
     func placeTextOnPasteboard(_ text: String) -> Bool {
@@ -562,26 +605,52 @@ final class ClipboardStore: ObservableObject {
         indexingImages = true
         Task {
             defer { indexingImages = false }
-            while let item = items.first(where: {
-                guard let name = $0.imageFilename else { return false }
-                return $0.kind == .image && $0.recognizedText == nil && !failedOCRFiles.contains(name)
-            }),
-                  let url = imageURL(for: item) {
-                let words = await Task.detached(priority: .utility) { () -> String? in
-                    let request = VNRecognizeTextRequest()
-                    request.revision = VNRecognizeTextRequestRevision3
-                    request.recognitionLevel = .accurate
-                    request.recognitionLanguages = ["zh-Hans", "en-US"]
-                    do {
-                        try VNImageRequestHandler(url: url).perform([request])
-                        return String((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
-                            .joined(separator: "\n").prefix(16_000))
-                    } catch { return nil }
-                }.value
-                guard let index = items.firstIndex(where: { $0.id == item.id && $0.imageFilename == item.imageFilename }) else { continue }
+            while true {
+                await InteractionActivity.waitForQuiet()
+                guard let item = items.first(where: {
+                    guard let name = $0.imageFilename else { return false }
+                    return $0.kind == .image && $0.recognizedText == nil && !failedOCRFiles.contains(name)
+                }), let url = imageURL(for: item) else { return }
+
+                let key = item.contentHash as NSString
+                let words: String?
+                if let cached = recognizedImages.object(forKey: key) {
+                    words = cached as String
+                } else {
+                    words = await recognizeImage(url)
+                }
                 guard let words else { failedOCRFiles.insert(url.lastPathComponent); continue }
-                items[index].recognizedText = words
-                save()
+                // A duplicate content hash can arrive while Vision is running.
+                recognizedImages.setObject(words as NSString, forKey: key, cost: words.utf8.count)
+                await InteractionActivity.waitForQuiet()
+                var next = items
+                for index in next.indices where next[index].kind == .image
+                    && next[index].contentHash == item.contentHash && next[index].recognizedText == nil {
+                    next[index].recognizedText = words
+                }
+                if next != items {
+                    items = next
+                    save()
+                }
+            }
+        }
+    }
+
+    nonisolated private static func recognizeText(at url: URL) async -> String? {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let request = VNRecognizeTextRequest()
+                request.revision = VNRecognizeTextRequestRevision3
+                request.recognitionLevel = .accurate
+                request.recognitionLanguages = ["zh-Hans", "en-US"]
+                do {
+                    try VNImageRequestHandler(url: url).perform([request])
+                    let text = String((request.results ?? []).compactMap { $0.topCandidates(1).first?.string }
+                        .joined(separator: "\n").prefix(16_000))
+                    continuation.resume(returning: text)
+                } catch {
+                    continuation.resume(returning: nil)
+                }
             }
         }
     }
@@ -694,10 +763,47 @@ final class ClipboardStore: ObservableObject {
     }
 }
 
+/// History image filenames are immutable. Edits create a fresh URL.
+private actor ClipboardPreviewCache {
+    static let shared = ClipboardPreviewCache()
+
+    private let results: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
+        cache.countLimit = 100
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+    private var pending: [String: Task<CGImage?, Never>] = [:]
+
+    func image(url: URL, pixels: Int) async -> CGImage? {
+        let key = "\(pixels):\(url.absoluteString)"
+        if let image = results.object(forKey: key as NSString) { return image }
+        if let task = pending[key] { return await task.value }
+        let task = Task.detached(priority: .userInitiated) { () -> CGImage? in
+            guard let source = CGImageSourceCreateWithURL(url as CFURL,
+                [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+            return CGImageSourceCreateThumbnailAtIndex(source, 0, [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: pixels,
+                kCGImageSourceShouldCacheImmediately: true
+            ] as CFDictionary)
+        }
+        pending[key] = task
+        let decoded = await task.value
+        pending[key] = nil
+        if let decoded {
+            results.setObject(decoded, forKey: key as NSString, cost: decoded.bytesPerRow * decoded.height)
+        }
+        return decoded
+    }
+}
+
 /// All mutable state belongs to the serial queue. Snapshots are immutable values.
 final class ClipboardPersistence: @unchecked Sendable {
     private let queue = DispatchQueue(label: "Zap.clipboard.persistence", qos: .utility)
     private var pending: (items: [ClipboardItem], directory: URL)?
+    private var committed: (items: [ClipboardItem], directory: URL)?
     private var obsoleteImages = Set<URL>()
     private var scheduled = false
 
@@ -730,8 +836,9 @@ final class ClipboardPersistence: @unchecked Sendable {
     private func writePending() -> Bool {
         guard let snapshot = pending else { return true }
         do {
-            let data = try JSONEncoder().encode(snapshot.items)
-            try data.write(to: snapshot.directory.appendingPathComponent("history.json"), options: .atomic)
+            let previous = committed?.directory == snapshot.directory ? committed?.items : nil
+            try ClipboardHistoryDatabase.write(snapshot.items, after: previous, in: snapshot.directory)
+            committed = snapshot
             pending = nil
         } catch {
             // Keep the latest snapshot for the next mutation or termination flush.

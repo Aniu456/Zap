@@ -20,11 +20,37 @@ final class TranslationEngine: ObservableObject {
 
     private var configurations: [String: TranslationSession.Configuration] = [:]
     private var request = 0
-    private var translateTicket = 0
+    fileprivate private(set) var translateTicket = 0
     private var prepare = false
     private var activeKey: String?
     private lazy var speech = AVSpeechSynthesizer()
     private var speaking: SpeechRole?
+
+    private struct RequestKey: Hashable {
+        let text: String
+        let source: String
+        let target: String
+    }
+
+    private let clock = ContinuousClock()
+    private var activeRequest: RequestKey?
+    private var recent: [RequestKey: (value: String, expiry: ContinuousClock.Instant)] = [:]
+    private var performing = Set<Int>()
+    private var waiting: [Int: [CheckedContinuation<Void, Never>]] = [:]
+
+    private let languageStatus: (String, String) async -> LanguageAvailability.Status
+
+    init(languageStatus: @escaping (String, String) async -> LanguageAvailability.Status = { from, to in
+        await LanguageAvailability().status(from: Locale.Language(identifier: from), to: Locale.Language(identifier: to))
+    }) {
+        self.languageStatus = languageStatus
+    }
+
+    func isProcessing(text: String, route: TranslationRoute) -> Bool {
+        guard case .translate(let from, let to) = route,
+              activeRequest == RequestKey(text: text, source: from, target: to) else { return false }
+        return phase == .checking || phase == .preparing || phase == .running
+    }
 
     enum SpeechRole {
         case source
@@ -51,10 +77,12 @@ final class TranslationEngine: ObservableObject {
 
     func submit(text: String, route: TranslationRoute, pair: TranslationPair) {
         stopSpeech()
+        self.pair = pair
+        guard !isProcessing(text: text, route: route) else { return }
         request += 1
         token += 1
         original = text
-        self.pair = pair
+        activeRequest = nil
         let id = request
         switch route {
         case .outside(let detected):
@@ -65,6 +93,14 @@ final class TranslationEngine: ObservableObject {
             source = from
             target = to
             prepare = false
+            let key = RequestKey(text: text, source: from, target: to)
+            activeRequest = key
+            let now = clock.now
+            recent = recent.filter { $0.value.expiry > now }
+            if let cached = recent[key] {
+                phase = .result(cached.value)
+                return
+            }
             phase = .checking
             Task { await self.resolve(id: id, from: from, to: to) }
         }
@@ -76,19 +112,40 @@ final class TranslationEngine: ObservableObject {
         arm()
     }
 
-    func perform(_ session: TranslationSession) async {
-        let id = translateTicket
-        let text = original
+    func perform(_ session: TranslationSession, ticket: Int? = nil) async {
+        await perform(ticket: ticket, prepareModels: { try await session.prepareTranslation() }) { text in
+            try await session.translate(text).targetText
+        }
+    }
+
+    func perform(ticket: Int? = nil, prepareModels: () async throws -> Void = {},
+                 translate: (String) async throws -> String) async {
+        let id = ticket ?? translateTicket
+        if performing.contains(id) {
+            await withCheckedContinuation { waiting[id, default: []].append($0) }
+        }
+        guard id == request, !Task.isCancelled, phase == .running || phase == .preparing,
+              !performing.contains(id), let key = activeRequest, !key.text.isEmpty else { return }
+        performing.insert(id)
+        defer {
+            performing.remove(id)
+            waiting.removeValue(forKey: id)?.forEach { $0.resume() }
+        }
         let shouldPrepare = prepare
-        guard !text.isEmpty else { return }
         do {
             if shouldPrepare {
-                try await session.prepareTranslation()
+                try await prepareModels()
                 guard id == request else { return }
             }
-            let translated = try await session.translate(text)
+            let translated = try await translate(key.text)
+            let value = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !value.isEmpty {
+                if recent.count >= 32, let oldest = recent.min(by: { $0.value.expiry < $1.value.expiry }) {
+                    recent.removeValue(forKey: oldest.key)
+                }
+                recent[key] = (value, clock.now.advanced(by: .seconds(120)))
+            }
             guard id == request else { return }
-            let value = translated.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
             phase = value.isEmpty ? .failed(L10n.translationFailed) : .result(value)
         } catch {
             guard id == request else { return }
@@ -103,10 +160,7 @@ final class TranslationEngine: ObservableObject {
     }
 
     private func resolve(id: Int, from: String, to: String) async {
-        let status = await LanguageAvailability().status(
-            from: Locale.Language(identifier: from),
-            to: Locale.Language(identifier: to)
-        )
+        let status = await languageStatus(from, to)
         guard id == request else { return }
         switch status {
         case .installed:
@@ -169,8 +223,8 @@ struct TranslationResultView: View {
         .frame(width: 320, alignment: .leading)
         .fixedSize(horizontal: true, vertical: true)
         .environment(\.locale, Locale(identifier: "zh-Hans-SG"))
-        .translationTask(engine.configuration) { session in
-            await engine.perform(session)
+        .translationTask(engine.configuration) { [ticket = engine.translateTicket] session in
+            await engine.perform(session, ticket: ticket)
         }
         .onChange(of: engine.token) { _, _ in engine.stopSpeech() }
         .onDisappear { engine.stopSpeech() }

@@ -81,6 +81,40 @@ final class ClipboardDetailTests: XCTestCase {
         XCTAssertNil(restored.items.first?.sourceBundleID)
     }
 
+    func testIdenticalImagesShareOneOCRRequestAndRemainSearchable() async throws {
+        actor Recognizer {
+            var calls = 0
+
+            func scan(_ url: URL) async -> String? {
+                calls += 1
+                return "Shared image transcript"
+            }
+        }
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let recognizer = Recognizer()
+        let legacy = directory.appendingPathComponent("history.json")
+        let rows = (0..<2).map { id in
+            ClipboardItem(id: UUID(), kind: .image, imageFilename: "image-\(id).png",
+                          contentHash: "same-data", createdAt: Date(), byteCount: 10)
+        }
+        try JSONEncoder().encode(rows).write(to: legacy)
+        let store = ClipboardStore(directory: directory, recognizeImage: { await recognizer.scan($0) })
+        store.load()
+        store.search("transcript")
+        for _ in 0..<100 where store.items.contains(where: { $0.recognizedText == nil }) {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        await store.searchTask?.value
+        let calls = await recognizer.calls
+        XCTAssertEqual(calls, 1)
+        XCTAssertEqual(Set(store.visibleRows.map(\.id)), Set(rows.map(\.id)))
+        XCTAssertTrue(store.flush())
+        XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+    }
+
     func testShiftClickSelectsContiguousRangeInListOrder() {
         let ids = (0..<5).map { _ in UUID() }
         XCTAssertEqual(ClipSelection.range(in: ids, from: ids[1], to: ids[3]), Array(ids[1...3]))

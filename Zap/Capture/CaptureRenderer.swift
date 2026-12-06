@@ -47,6 +47,33 @@ enum CaptureRenderer {
         return context.makeImage()
     }
 
+    struct MosaicPatch {
+        let rect: CGRect
+        let image: CGImage
+    }
+
+    /// Each patch uses the same block grid as export, including partial edge blocks.
+    /// Earlier patches supply source pixels where mosaic marks overlap.
+    static func mosaicPatch(base: CGImage, rect: CGRect, after patches: [MosaicPatch]) -> MosaicPatch? {
+        let area = CaptureGeometry.pixelRect(from: rect, imageWidth: base.width, imageHeight: base.height)
+        guard !area.isEmpty else { return nil }
+        let pixels = CGRect(x: area.x, y: area.y, width: area.width, height: area.height)
+        guard let cropped = base.cropping(to: pixels), let context = makeContext(for: cropped) else { return nil }
+        let bounds = CGRect(origin: .zero, size: pixels.size)
+        context.interpolationQuality = .none
+        context.setBlendMode(.copy)
+        context.draw(cropped, in: bounds)
+        for patch in patches where patch.rect.intersects(pixels) {
+            let destination = CGRect(x: patch.rect.minX - pixels.minX, y: pixels.maxY - patch.rect.maxY,
+                                     width: patch.rect.width, height: patch.rect.height)
+            context.draw(patch.image, in: destination)
+        }
+        applyMosaic(context, width: area.width, height: area.height,
+                    area: CaptureGeometry.PixelRect(x: 0, y: 0, width: area.width, height: area.height),
+                    block: max(8, min(base.width, base.height) / 80))
+        return context.makeImage().map { MosaicPatch(rect: pixels, image: $0) }
+    }
+
     static func pngData(from image: CGImage) -> Data? {
         let data = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil) else {
@@ -57,11 +84,10 @@ enum CaptureRenderer {
         return data as Data
     }
 
-    /// Encode an immutable render away from the event loop. Only a confirmed
-    /// save has a destination; the same PNG bytes can be published for copy.
+    /// Encode an immutable render once, then use those bytes for copy and save.
     static func exportPNG(_ image: CGImage, to url: URL? = nil) async throws -> Data {
         try Task.checkCancellation()
-        guard let data = pngData(from: image) else { throw CocoaError(.fileWriteUnknown) }
+        guard let data = await CapturePNGCache.shared.data(for: image) else { throw CocoaError(.fileWriteUnknown) }
         try Task.checkCancellation()
         if let url { try data.write(to: url, options: .atomic) }
         return data
@@ -96,20 +122,25 @@ enum CaptureRenderer {
 
     private static func pixelate(context: CGContext, imageWidth: Int, imageHeight: Int, rect: CGRect) {
         let area = CaptureGeometry.pixelRect(from: rect, imageWidth: imageWidth, imageHeight: imageHeight)
+        let block = max(8, min(imageWidth, imageHeight) / 80)
+        applyMosaic(context, width: imageWidth, height: imageHeight, area: area, block: block)
+    }
+
+    private static func applyMosaic(_ context: CGContext, width: Int, height: Int,
+                                    area: CaptureGeometry.PixelRect, block: Int) {
         guard !area.isEmpty, let data = context.data else { return }
         let bytesPerRow = context.bytesPerRow
-        let count = bytesPerRow * imageHeight
+        let count = bytesPerRow * height
         guard count > 0 else { return }
         let pixels = UnsafeMutableBufferPointer(
             start: data.assumingMemoryBound(to: UInt8.self),
             count: count
         )
         // The base image was drawn upright, so row 0 is the top. Mosaic rects use that origin.
-        let block = max(8, min(imageWidth, imageHeight) / 80)
         MosaicBuffer.pixelate(
             pixels: pixels,
-            width: imageWidth,
-            height: imageHeight,
+            width: width,
+            height: height,
             bytesPerRow: bytesPerRow,
             rect: area,
             block: block
@@ -180,5 +211,44 @@ enum CaptureRenderer {
         text.draw(at: .zero)
         NSGraphicsContext.restoreGraphicsState()
         context.restoreGState()
+    }
+}
+
+
+private actor CapturePNGCache {
+    static let shared = CapturePNGCache()
+
+    // Keep the source alive so a recycled object address cannot identify another image.
+    private final class Entry {
+        let image: CGImage
+        let data: Data
+
+        init(image: CGImage, data: Data) {
+            self.image = image
+            self.data = data
+        }
+    }
+
+    private let results: NSCache<CGImage, Entry> = {
+        let cache = NSCache<CGImage, Entry>()
+        cache.countLimit = 4
+        cache.totalCostLimit = 96 * 1024 * 1024
+        return cache
+    }()
+    private var pending: [ObjectIdentifier: Task<Data?, Never>] = [:]
+
+    func data(for image: CGImage) async -> Data? {
+        if let hit = results.object(forKey: image) { return hit.data }
+        let key = ObjectIdentifier(image)
+        if let task = pending[key] { return await task.value }
+        let task = Task.detached(priority: .userInitiated) { CaptureRenderer.pngData(from: image) }
+        pending[key] = task
+        let encoded = await task.value
+        pending[key] = nil
+        if let encoded {
+            results.setObject(Entry(image: image, data: encoded), forKey: image,
+                              cost: image.bytesPerRow * image.height + encoded.count)
+        }
+        return encoded
     }
 }

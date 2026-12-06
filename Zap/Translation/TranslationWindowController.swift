@@ -205,6 +205,11 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
 
     @available(macOS 15, *)
     private func presentCard(text: String, route: TranslationRoute, pair: TranslationPair, anchor: CGRect) {
+        if card?.isShown == true, TranslationEngine.shared.isProcessing(text: text, route: route) {
+            TranslationEngine.shared.submit(text: text, route: route, pair: pair)
+            apply(anchor)
+            return
+        }
         closeCard()
         if PaletteController.shared.isPresented { PaletteController.shared.hide() }
         TranslationEngine.shared.submit(text: text, route: route, pair: pair)

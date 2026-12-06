@@ -52,7 +52,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        AppIconArtwork.install()
         installMainMenu()
     }
 
@@ -78,6 +77,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ClipboardMonitor.shared.start()
         DispatchQueue.main.async {
             PaletteController.shared.prepareForFirstOpen()
+        }
+        Task {
+            await InteractionActivity.waitForQuiet()
+            AppIconArtwork.install()
         }
     }
 

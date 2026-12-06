@@ -24,7 +24,7 @@ struct LaunchableApp: Identifiable, Hashable, Codable, Sendable {
     }
 }
 
-struct RankedApp: Identifiable {
+struct RankedApp: Identifiable, Sendable {
     var id: String { app.id }
     let app: LaunchableApp
     let match: FuzzyMatch
@@ -38,6 +38,7 @@ private struct LauncherSearchIndex: Sendable {
     }
 
     let entries: [Entry]
+    let candidateCount: Int
 
     init(apps: [LaunchableApp], savedAliases: [String: [String]]?, previous: LauncherSearchIndex?) {
         let reusable = Dictionary((previous?.entries ?? []).map { ($0.app, $0) }, uniquingKeysWith: { first, _ in first })
@@ -55,29 +56,41 @@ private struct LauncherSearchIndex: Sendable {
             }
             return Entry(app: app, name: .init(app.name), aliases: aliases.map(FuzzyMatcher.PreparedCandidate.init))
         }
+        candidateCount = entries.reduce(0) { $0 + 1 + $1.aliases.count }
     }
 
     var aliasesByPath: [String: [String]] {
         Dictionary(entries.map { ($0.app.path, $0.aliases.map(\.text)) }, uniquingKeysWith: { first, _ in first })
     }
 
-    func ranked(_ text: String) -> [RankedApp] {
-        let query = FuzzyMatcher.PreparedQuery(text)
+    struct Search: Sendable {
+        let query: FuzzyMatcher.PreparedQuery
+        let rows: [RankedApp]
+        let states: [FuzzyMatcher.PrefixState]
+    }
+
+    func ranked(_ query: FuzzyMatcher.PreparedQuery, extending prefix: Search?) -> Search {
         var rows: [RankedApp] = []
+        var states: [FuzzyMatcher.PrefixState] = []
+        states.reserveCapacity(candidateCount)
         for entry in entries {
-            guard !Task.isCancelled else { return [] }
-            let name = entry.name.match(query)
+            guard !Task.isCancelled else { break }
+            let (name, nameState) = entry.name.match(query, extending: prefix?.states[states.count])
+            states.append(nameState)
             var best = name?.score
             for alias in entry.aliases {
-                if let score = alias.match(query)?.score { best = max(best ?? score, score) }
+                let (match, state) = alias.match(query, extending: prefix?.states[states.count])
+                states.append(state)
+                if let score = match?.score { best = max(best ?? score, score) }
             }
             if let best {
                 rows.append(RankedApp(app: entry.app, match: FuzzyMatch(score: best, indices: name?.indices ?? [])))
             }
         }
         // Stable sorting keeps the catalog's localized alphabetical order for ties.
-        return rows.sorted { $0.match.score > $1.match.score }
+        return Search(query: query, rows: rows.sorted { $0.match.score > $1.match.score }, states: states)
     }
+
 }
 
 @MainActor
@@ -93,7 +106,7 @@ final class AppIndex: ObservableObject {
     private var searchTask: Task<Void, Never>?
     private var query = ""
     private var generation = 0
-    private var recentResults: [(String, [RankedApp])] = []
+    private var recentResults: [LauncherSearchIndex.Search] = []
 
     var hasPendingResults: Bool { searchTask != nil || (apps.isEmpty && initialLoad != nil) }
 
@@ -119,7 +132,8 @@ final class AppIndex: ObservableObject {
         scanInFlight = true
         isScanning = true
         initialLoad = Task {
-            watchers = await Task.detached(priority: .utility) { Self.watchInstallLocations() }.value
+            let watch = Task.detached(priority: .utility) { Self.watchInstallLocations() }
+            Task { watchers = await watch.value }
             let cached = await Task.detached(priority: .userInitiated) {
                 AppIndexStore.supportDirectory().flatMap(AppIndexStore.loadSnapshot)
             }.value
@@ -131,7 +145,7 @@ final class AppIndex: ObservableObject {
                 scanInFlight = false
                 rescan()
             } else {
-                await apply(AppScanner.scan())
+                await apply(Task.detached(priority: .utility) { await AppScanner.scan() }.value)
                 initialLoad = nil
                 isScanning = false
             }
@@ -162,26 +176,29 @@ final class AppIndex: ObservableObject {
             visibleRows = query.isEmpty ? emptyRows : []
             return
         }
-        if let cached = recentResults.first(where: { $0.0 == query }) {
-            visibleRows = cached.1
+        let prepared = FuzzyMatcher.PreparedQuery(query)
+        if let cached = recentResults.first(where: { $0.query.characters == prepared.characters }) {
+            visibleRows = cached.rows
             return
         }
+        let prefix = recentResults.filter { prepared.characters.starts(with: $0.query.characters) }
+            .max { $0.query.characters.count < $1.query.characters.count }
         let version = generation
-        searchTask = Task.detached(priority: .userInitiated) { [weak self, query] in
+        searchTask = Task.detached(priority: .userInitiated) { [weak self] in
             let index = await preparedIndex.value
             guard !Task.isCancelled else { return }
-            let rows = index.ranked(query)
+            let match = index.ranked(prepared, extending: prefix)
             guard !Task.isCancelled else { return }
-            await self?.publish(rows, query: query, version: version)
+            await self?.publish(match, version: version)
         }
     }
 
-    private func publish(_ rows: [RankedApp], query: String, version: Int) {
+    private func publish(_ result: LauncherSearchIndex.Search, version: Int) {
         guard generation == version else { return }
-        recentResults.append((query, rows))
+        recentResults.append(result)
         if recentResults.count > 6 { recentResults.removeFirst() }
         searchTask = nil
-        visibleRows = rows
+        visibleRows = result.rows
     }
 
     func loadIcon(for app: LaunchableApp) async -> NSImage {
@@ -229,7 +246,8 @@ final class AppIndex: ObservableObject {
             isScanning = true
         }
         Task {
-            let found = await AppScanner.scan()
+            await InteractionActivity.waitForQuiet()
+            let found = await Task.detached(priority: .background) { await AppScanner.scan() }.value
             await apply(found)
         }
     }
@@ -359,7 +377,14 @@ enum AppScanner {
         var apps = await withTaskGroup(of: [LaunchableApp].self) { group in
             for start in stride(from: 0, to: urls.count, by: chunkSize) {
                 let chunk = urls[start..<min(start + chunkSize, urls.count)]
-                group.addTask { chunk.compactMap { makeApp(url: $0) } }
+                group.addTask {
+                    var found: [LaunchableApp] = []
+                    for (offset, url) in chunk.enumerated() {
+                        if offset.isMultiple(of: 8) { await InteractionActivity.waitForQuiet() }
+                        if let app = makeApp(url: url) { found.append(app) }
+                    }
+                    return found
+                }
             }
             var results: [LaunchableApp] = []
             for await batch in group { results.append(contentsOf: batch) }
