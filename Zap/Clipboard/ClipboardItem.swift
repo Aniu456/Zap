@@ -115,25 +115,43 @@ struct ClipboardItem: Identifiable, Codable, Equatable, Sendable {
     }
 
     private static func collapse(_ text: String, limit: Int = 8_000) -> String {
-        var result = ""
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(min(limit, text.utf8.count))
         var count = 0
         var pendingSpace = false
-        for character in text {
-            if character.isWhitespace {
-                pendingSpace = !result.isEmpty
+        let utf8 = text.utf8
+        var index = utf8.startIndex
+        while index < utf8.endIndex {
+            let start = index
+            let byte = utf8[start]
+            utf8.formIndex(after: &index)
+            // ASCII followed by ASCII forms one grapheme, except for CRLF.
+            // At a Unicode boundary let Swift consume the entire grapheme.
+            let ascii = byte < 128 && (index == utf8.endIndex || utf8[index] < 128)
+            let whitespace: Bool
+            if ascii {
+                whitespace = byte == 32 || (9...13).contains(byte)
+                if byte == 13, index < utf8.endIndex, utf8[index] == 10 { utf8.formIndex(after: &index) }
+            } else {
+                whitespace = text[start].isWhitespace
+                index = text.index(after: start)
+            }
+            if whitespace {
+                pendingSpace = !bytes.isEmpty
                 continue
             }
             if pendingSpace {
-                result.append(" ")
+                bytes.append(32)
                 count += 1
                 if count == limit { break }
                 pendingSpace = false
             }
-            result.append(character)
+            if ascii { bytes.append(byte) }
+            else { bytes.append(contentsOf: utf8[start..<index]) }
             count += 1
             if count == limit { break }
         }
-        return result
+        return String(decoding: bytes, as: UTF8.self)
     }
 }
 

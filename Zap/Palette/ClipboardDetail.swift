@@ -12,9 +12,8 @@ struct ClipboardDetail: View {
     @State private var failed = false
     @FocusState private var textFocused: Bool
 
-    private var selection: [ClipboardItem] { palette.orderedSelection }
-
     var body: some View {
+        let selection = palette.orderedSelection
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Spacer()

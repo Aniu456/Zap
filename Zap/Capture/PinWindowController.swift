@@ -38,7 +38,7 @@ final class PinWindowController: NSObject, NSMenuDelegate {
     }
 
     private func showPin() {
-        let view = PinContentView(image: snapshot.image)
+        let view = PinContentView(image: snapshot.image, rendered: snapshot.rendered)
         view.menu = optionsMenu
         window.isMovableByWindowBackground = true
         view.onClose = { [weak self] in self?.close() }
@@ -195,18 +195,28 @@ final class PinContentView: NSView {
     var onClose: (() -> Void)?
     let loupe = PixelLoupe()
     private(set) var picking = false
-    private lazy var bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+    private lazy var bitmap = rendered ?? image.cgImage(forProposedRect: nil, context: nil, hints: nil)
     var onScale: ((CGFloat) -> Void)?
     var onResetScale: (() -> Void)?
 
     private let image: NSImage
+    private let rendered: CGImage?
+    private let imageLayer: CALayer?
     private let closeButton = NSButton()
     private var tracking: NSTrackingArea?
 
-    init(image: NSImage) {
+    init(image: NSImage, rendered: CGImage? = nil) {
         self.image = image
+        self.rendered = rendered
+        imageLayer = rendered == nil ? nil : CALayer()
         super.init(frame: .zero)
         wantsLayer = true
+        if let imageLayer, let rendered {
+            imageLayer.actions = ["bounds": NSNull(), "position": NSNull()]
+            imageLayer.contentsGravity = .resize
+            imageLayer.contents = rendered
+            layer?.addSublayer(imageLayer)
+        }
         layer?.borderWidth = 1
         refreshTheme()
         closeButton.isBordered = false
@@ -241,6 +251,7 @@ final class PinContentView: NSView {
 
     override func layout() {
         super.layout()
+        imageLayer?.frame = bounds
         closeButton.frame = NSRect(x: bounds.maxX - 26, y: bounds.maxY - 26, width: 20, height: 20)
     }
 
@@ -260,7 +271,7 @@ final class PinContentView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        image.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1)
+        if imageLayer == nil { image.draw(in: bounds, from: .zero, operation: .sourceOver, fraction: 1) }
     }
 
     override func mouseEntered(with event: NSEvent) {

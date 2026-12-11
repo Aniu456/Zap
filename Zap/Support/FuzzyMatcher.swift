@@ -188,14 +188,128 @@ enum FuzzyMatcher {
 
         let count = characterCount ?? candidate.count
         guard queryChars.count <= count + allowedEdits(queryChars.count) else { return nil }
-        if let match = subsequenceMatch(query: queryChars, candidate: candidate, count: count) {
+        if let match = subsequenceMatch(query: queryChars, candidate: candidate[...], count: count) {
             return match
         }
         guard allowedEdits(queryChars.count) > 0 else { return nil }
         return typoMatch(query: queryChars, compact: candidate.map(foldCharacter).filter { !$0.isWhitespace })
     }
 
-    private static func subsequenceMatch(query: [Character], candidate: String, count: Int) -> FuzzyMatch? {
+    /// First and last occurrences bound the part of a long clip worth scanning.
+    /// Positions are grapheme offsets in the original title, as used by the UI.
+    struct LongCandidate {
+        private struct Position {
+            let index: String.Index
+            let offset: Int
+        }
+        private struct Span {
+            let first: Position
+            var last: Position
+        }
+        private let text: String
+        private let spans: [Character: Span]
+        private let count: Int
+        private let compactCount: Int
+
+        init(_ text: String) {
+            self.text = text
+            var spans: [Character: Span] = [:]
+            var ascii = [Span?](repeating: nil, count: 128)
+            var count = 0, compactCount = 0
+            var index = text.startIndex
+            for character in text {
+                let position = Position(index: index, offset: count)
+                let asciiLetter: UInt8?
+                if let byte = character.asciiValue, character.utf8.count == 1 {
+                    asciiLetter = (65...90).contains(byte) ? byte + 32 : byte
+                    if byte != 32 && !(9...13).contains(byte) { compactCount += 1 }
+                } else {
+                    let letter = foldCharacter(character)
+                    asciiLetter = letter.utf8.count == 1 ? letter.asciiValue : nil
+                    if asciiLetter == nil {
+                        spans[letter, default: Span(first: position, last: position)].last = position
+                    }
+                    if !letter.isWhitespace { compactCount += 1 }
+                }
+                if let asciiLetter {
+                    let slot = Int(asciiLetter)
+                    if ascii[slot] == nil {
+                        ascii[slot] = Span(first: position, last: position)
+                    } else {
+                        ascii[slot]?.last = position
+                    }
+                }
+                text.utf8.formIndex(&index, offsetBy: character.utf8.count)
+                count += 1
+            }
+            for (slot, span) in ascii.enumerated() {
+                guard let span else { continue }
+                spans[Character(UnicodeScalar(UInt8(slot)))] = span
+            }
+            self.count = count
+            self.compactCount = compactCount
+            self.spans = spans
+        }
+
+        var estimatedCost: Int {
+            text.utf8.count + spans.capacity * (MemoryLayout<Character>.stride + MemoryLayout<Span>.stride)
+        }
+
+        func match(_ query: PreparedQuery) -> FuzzyMatch? {
+            let letters = query.characters
+            let budget = allowedEdits(letters.count)
+            guard let first = letters.first, let last = letters.last else { return FuzzyMatch(score: 0, indices: []) }
+            guard letters.count <= count + budget else { return nil }
+            var missing = 0
+            for letter in letters where spans[letter] == nil {
+                missing += 1
+                if missing > budget { return nil }
+            }
+            if missing == 0, let start = spans[first]?.first, let end = spans[last]?.last, start.offset <= end.offset {
+                let previous = start.offset == 0 ? nil : text[text.index(before: start.index)]
+                if let exact = subsequenceMatch(query: letters, candidate: text[start.index...end.index],
+                                                count: count, offset: start.offset, previous: previous) {
+                    return exact
+                }
+            }
+            guard budget > 0, compactCount > 0, letters.count <= compactCount + budget else { return nil }
+            // Whole-name distance has precedence when it can qualify.
+            if compactCount <= letters.count + budget {
+                return typoMatch(query: letters, compact: text.map(foldCharacter).filter { !$0.isWhitespace })
+            }
+
+            guard let range = typoWindow(for: letters, budget: budget, missing: missing) else { return nil }
+            let window = text[range].map(foldCharacter).filter { !$0.isWhitespace }
+            let distance = substringDistance(query: letters, candidate: window, limit: budget)
+            return typoScore(distance: distance, limit: budget, queryCount: letters.count, candidateCount: compactCount)
+        }
+
+        private func typoWindow(for letters: [Character], budget: Int, missing: Int) -> Range<String.Index>? {
+            // After accounting for missing letters, at most 'remaining' more
+            // query positions may disappear. Among any remaining + 1 positions,
+            // at least one survives, even if it was transposed. This bounds both
+            // ends of the scan once we allow for the longest matching substring.
+            let present = letters.compactMap { spans[$0] }
+            let remaining = budget - missing
+            var start = present.map(\.first.index).sorted(by: >)[remaining]
+            var end = text.index(after: present.map(\.last.index).sorted()[remaining])
+            let reach = letters.count + budget - 1
+            var steps = 0
+            while start > text.startIndex && steps < reach {
+                text.formIndex(before: &start)
+                if !foldCharacter(text[start]).isWhitespace { steps += 1 }
+            }
+            steps = 0
+            while end < text.endIndex && steps < reach {
+                if !foldCharacter(text[end]).isWhitespace { steps += 1 }
+                text.formIndex(after: &end)
+            }
+            return start < end ? start..<end : nil
+        }
+    }
+
+    private static func subsequenceMatch(query: [Character], candidate: Substring, count: Int,
+                                         offset: Int = 0, previous: Character? = nil) -> FuzzyMatch? {
         var queryIndex = 0
         var indices: [Int] = []
         indices.reserveCapacity(query.count)
@@ -203,9 +317,10 @@ enum FuzzyMatcher {
         var run = 0
         var last = -2
 
-        var previous: Character?
-        for (index, character) in candidate.enumerated() {
+        var previous = previous
+        for (localIndex, character) in candidate.enumerated() {
             if queryIndex == query.count { break }
+            let index = offset + localIndex
             defer { previous = character }
             guard foldCharacter(character) == query[queryIndex] else { continue }
 
@@ -275,6 +390,10 @@ enum FuzzyMatcher {
             if direct <= limit || candidate.count <= query.count { return direct }
         }
 
+        return substringDistance(query: query, candidate: candidate, limit: limit)
+    }
+
+    private static func substringDistance(query: [Character], candidate: [Character], limit: Int) -> Int {
         // A zero-cost candidate prefix lets each column start a new substring.
         // Distances within the limit imply the same window lengths as the old
         // sliding-window search. Keep three columns for adjacent transpositions.

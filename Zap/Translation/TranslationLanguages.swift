@@ -21,6 +21,20 @@ enum TranslationRoute: Equatable {
 /// English word is not reported as some other Latin language. A language outside the
 /// pair is reported only when the unconstrained guess is confident.
 enum TranslationLanguages {
+    /// Reopening the same translation card only needs a new language decision
+    /// if the recognition sample or the configured pair changed.
+    struct Router {
+        private var last: (sample: String, pair: TranslationPair, route: TranslationRoute)?
+
+        mutating func route(for text: String, pair: TranslationPair) -> TranslationRoute {
+            let sample = TranslationLanguages.sample(text)
+            if let last, last.pair == pair, last.sample == sample { return last.route }
+            let route = TranslationLanguages.recognize(sample, pair: pair)
+            last = (sample, pair, route)
+            return route
+        }
+    }
+
     static func languageCode(of identifier: String) -> String {
         Locale.Language(identifier: identifier).languageCode?.identifier ?? identifier
     }
@@ -31,7 +45,12 @@ enum TranslationLanguages {
 
     /// Recognizes `text` and picks a direction for `pair`.
     static func route(for text: String, pair: TranslationPair) -> TranslationRoute {
-        let sample = String(text.prefix(512))
+        recognize(sample(text), pair: pair)
+    }
+
+    private static func sample(_ text: String) -> String { String(text.prefix(512)) }
+
+    private static func recognize(_ sample: String, pair: TranslationPair) -> TranslationRoute {
         guard TranslationInput.hasContent(sample) else { return .undetected }
         // Asking for one hypothesis makes its probability 1, so confidence would be useless.
         let open = hypothesis(in: sample, constrainedTo: nil)

@@ -379,6 +379,32 @@ final class CaptureRendererOrientationTests: XCTestCase {
         }
     }
 
+    func testPreviewAndDirectRenderMatchEveryPixelIncludingAlphaAndAnnotations() throws {
+        let base = makeImage(width: 41, height: 37) { x, y in
+            let alpha = UInt8((x + y) % 4 * 85)
+            return (min(UInt8(x * 5), alpha), min(UInt8(y * 6), alpha), alpha / 2, alpha)
+        }
+        let rects = [CGRect(x: 2.5, y: -1.5, width: 28.3, height: 19),
+                     CGRect(x: 11, y: 7, width: 32, height: 24)]
+        var patches: [CaptureRenderer.MosaicPatch] = []
+        for rect in rects {
+            patches.append(try XCTUnwrap(CaptureRenderer.mosaicPatch(base: base, rect: rect, after: patches)))
+        }
+        let marks: [CaptureMark] = [.mosaic(rects[0]), .box(CGRect(x: 12, y: 5, width: 23, height: 21)), .mosaic(rects[1])]
+        let expected = try XCTUnwrap(CaptureRenderer.render(base: base, marks: marks))
+        for candidate in [patches, Array(patches.prefix(1))] {
+            let image = try XCTUnwrap(CaptureRenderer.render(base: base, marks: marks,
+                                                              mosaicPreview: CaptureMosaicPreview(patches: candidate)))
+            for y in 0..<base.height {
+                for x in 0..<base.width {
+                    let (r, g, b, a) = try XCTUnwrap(sample(image, x: x, yFromTop: y))
+                    let (er, eg, eb, ea) = try XCTUnwrap(sample(expected, x: x, yFromTop: y))
+                    XCTAssertEqual([r, g, b, a], [er, eg, eb, ea], "pixel (\(x), \(y))")
+                }
+            }
+        }
+    }
+
     private func makeImage(width: Int, height: Int, fill: (Int, Int) -> (UInt8, UInt8, UInt8, UInt8)) -> CGImage {
         var bytes = [UInt8](repeating: 0, count: width * height * 4)
         for y in 0..<height {

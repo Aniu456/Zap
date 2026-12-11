@@ -3,6 +3,18 @@ import XCTest
 @testable import Zap
 
 final class TranslationShortcutTests: XCTestCase {
+    func testRepeatingRecognitionUsesCurrentSampleAndPair() {
+        var router = TranslationLanguages.Router()
+        let prefix = String(repeating: "The application is ready. ", count: 22)
+        let english = prefix + "first suffix"
+        let second = prefix + "another suffix"
+        let custom = TranslationPair(first: "en", second: "ja")
+        for (text, pair) in [(english, .default), (second, .default), (second, custom),
+                             ("今天天气很好。", .default), ("", .default)] {
+            XCTAssertEqual(router.route(for: text, pair: pair), TranslationLanguages.route(for: text, pair: pair))
+        }
+    }
+
     func testPairDirectionFollowsTheSystemLanguageCode() {
         let pair = TranslationPair.default
         XCTAssertEqual(

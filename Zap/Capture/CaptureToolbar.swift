@@ -19,7 +19,7 @@ final class CaptureToolbar: NSView {
     private var dragMoved = false
     private var pressedButton: NSButton?
     private var separators: [NSView] = []
-    private var currentTool: CaptureTool = .arrow
+    private var currentTool: CaptureTool?
     private let gripWidth: CGFloat = 16
 
     override init(frame frameRect: NSRect) {
@@ -141,7 +141,8 @@ final class CaptureToolbar: NSView {
             NSCursor.closedHand.pop()
         } else if let button, button.isEnabled,
                   button.frame.contains(convert(event.locationInWindow, from: nil)) {
-            button.performClick(nil)
+            // This view already tracked and highlighted the press.
+            button.sendAction(button.action, to: button.target)
         }
         dragGrab = nil
         dragMoved = false
@@ -155,12 +156,12 @@ final class CaptureToolbar: NSView {
     }
 
     func setTool(_ tool: CaptureTool) {
+        guard currentTool != tool else { return }
+        if let previous = currentTool, let button = toolButtons[previous] { style(button, selected: false) }
         currentTool = tool
         if let selected = toolButtons[tool] {
             colorDot.frame.origin.x = selected.frame.maxX - colorDot.frame.width
-        }
-        for (candidate, button) in toolButtons {
-            style(button, selected: candidate == tool)
+            style(selected, selected: true)
         }
     }
 

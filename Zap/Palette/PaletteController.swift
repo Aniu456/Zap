@@ -21,7 +21,7 @@ final class PaletteController: ObservableObject {
             InteractionActivity.mark()
             pendingCommit?.cancel()
             resetLauncherInput()
-            selectedIndex = 0
+            if selectedIndex != 0 { selectedIndex = 0 }
             if mode == .clipboard {
                 closePreview()
                 ClipboardStore.shared.search(query)
@@ -105,8 +105,13 @@ final class PaletteController: ObservableObject {
             TranslationWindowController.shared.dismiss()
         }
         let panel = ensurePanel()
-        panel.searchField?.abortEditing()
-        panel.searchField?.stringValue = ""
+        if let field = panel.searchField {
+            if let editor = field.currentEditor() as? NSTextView,
+               !editor.string.isEmpty || editor.hasMarkedText() || editor.undoManager?.canUndo == true || editor.undoManager?.canRedo == true {
+                field.abortEditing()
+            }
+            if !field.stringValue.isEmpty { field.stringValue = "" }
+        }
         if !query.isEmpty { query = "" }
         if selectedIndex != 0 { selectedIndex = 0 }
         if mode == .clipboard, let first = ClipboardStore.shared.visibleRows.first {
@@ -115,7 +120,7 @@ final class PaletteController: ObservableObject {
         fieldToken &+= 1
         position(panel)
         isPresented = true
-        NSApp.activate()
+        if !NSApp.isActive { NSApp.activate() }
         panel.orderFrontRegardless()
         installKeyMonitor()
         installClickMonitor()
@@ -143,9 +148,9 @@ final class PaletteController: ObservableObject {
         resetLauncherInput()
         pendingCommit?.cancel()
         closePreview()
-        isPresented = false
-        query = ""
-        panel?.orderOut(nil)
+        if isPresented { isPresented = false }
+        if !query.isEmpty { query = "" }
+        if let panel, panel.isVisible { panel.orderOut(nil) }
         removeKeyMonitor()
         removeClickMonitor()
     }

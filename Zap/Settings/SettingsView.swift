@@ -350,16 +350,27 @@ private final class HotkeyCapture: ObservableObject {
 
 @available(macOS 15, *)
 private struct TranslationBetaSettings: View {
+    private struct Choice: Identifiable {
+        let id: String
+        let name: String
+
+        init(_ id: String) {
+            self.id = id
+            name = TranslationLanguages.displayName(of: id)
+        }
+    }
+
     @ObservedObject private var settings = SettingsStore.shared
-    @State private var languages: [String] = []
+    @State private var languages: [Choice] = []
     @State private var packs: [String: LanguageAvailability.Status] = [:]
     @State private var downloadConfig: TranslationSession.Configuration?
     @State private var preparing: String?
 
     var body: some View {
+        let options = choices
         Section {
-            languageRow(L10n.translationLanguageA, selection: first, other: settings.translationPair.second)
-            languageRow(L10n.translationLanguageB, selection: second, other: settings.translationPair.first)
+            languageRow(L10n.translationLanguageA, selection: first, other: settings.translationPair.second, options: options)
+            languageRow(L10n.translationLanguageB, selection: second, other: settings.translationPair.first, options: options)
             Button(L10n.translationRestorePair) { settings.restoreDefaultTranslationPair() }
                 .task { await loadLanguages() }
                 .task(id: pairKey) { await refreshStatus() }
@@ -391,11 +402,11 @@ private struct TranslationBetaSettings: View {
         Binding(get: { settings.translationPair.second }, set: { settings.setTranslationPair(second: $0) })
     }
 
-    private func languageRow(_ title: String, selection: Binding<String>, other: String) -> some View {
+    private func languageRow(_ title: String, selection: Binding<String>, other: String, options: [Choice]) -> some View {
         HStack {
             Picker(title, selection: selection) {
-                ForEach(choices(ensuring: selection.wrappedValue), id: \.self) { id in
-                    Text(TranslationLanguages.displayName(of: id)).tag(id)
+                ForEach(options) { choice in
+                    Text(choice.name).tag(choice.id)
                 }
             }
             status(for: selection.wrappedValue, other: other)
@@ -413,20 +424,20 @@ private struct TranslationBetaSettings: View {
         }
     }
 
-    private func choices(ensuring selected: String) -> [String] {
-        var ids = Set(languages)
-        ids.insert(selected)
-        ids.insert(settings.translationPair.first)
-        ids.insert(settings.translationPair.second)
-        return ids.sorted {
-            TranslationLanguages.displayName(of: $0).localizedStandardCompare(TranslationLanguages.displayName(of: $1))
-                == .orderedAscending
-        }
+    private var choices: [Choice] {
+        let pair = settings.translationPair
+        let extra = Set([pair.first, pair.second]).filter { id in !languages.contains { $0.id == id } }
+        guard !extra.isEmpty else { return languages }
+        return Self.sorted(languages + extra.map(Choice.init))
+    }
+
+    private static func sorted(_ choices: [Choice]) -> [Choice] {
+        choices.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
     private func loadLanguages() async {
         let names = await LanguageAvailability().supportedLanguages.map(\.minimalIdentifier)
-        languages = names
+        languages = Self.sorted(Set(names).map(Choice.init))
     }
 
     private func refreshStatus() async {

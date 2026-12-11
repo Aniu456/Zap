@@ -21,14 +21,14 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         Task {
             await InteractionActivity.waitForQuiet()
             guard window.isVisible else { return }
-            AccessibilityPermission.shared.refresh()
-            ScreenRecordingPermission.shared.refresh()
+            AccessibilityPermission.shared.refreshInBackground()
+            ScreenRecordingPermission.shared.refreshInBackground()
         }
         if permissionTimer == nil {
             let timer = Timer(timeInterval: 1, repeats: true) { _ in
                 MainActor.assumeIsolated {
-                    AccessibilityPermission.shared.refresh()
-                    ScreenRecordingPermission.shared.refresh()
+                    AccessibilityPermission.shared.refreshInBackground()
+                    ScreenRecordingPermission.shared.refreshInBackground()
                 }
             }
             timer.tolerance = 0.25

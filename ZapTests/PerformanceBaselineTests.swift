@@ -9,6 +9,46 @@ import XCTest
 final class PerformanceBaselineTests: XCTestCase {
     private let clock = ContinuousClock()
 
+    func testClipboardTypingAndBackspacingThroughLongLogs() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let items = (0..<160).map { i in
+            let line = i.isMultiple(of: 2) ? "INFO worker completed task, waiting for next request.\n"
+                : "INFO 任务处理完成，waiting for next request.\n"
+            let text = String(repeating: line, count: 90) + "ticket ZK-\(1000 + i)"
+            return ClipboardItem(id: UUID(), kind: .text, text: text, contentHash: String(i),
+                                 createdAt: Date(timeIntervalSince1970: Double(i)), byteCount: text.utf8.count)
+        }
+        try JSONEncoder().encode(items).write(to: directory.appendingPathComponent("history.json"))
+        let store = ClipboardStore(testingDirectory: directory)
+        store.load(from: directory)
+        func search(_ query: String) async -> Double {
+            let start = clock.now
+            store.search(query)
+            await store.searchTask?.value
+            return ms(since: start)
+        }
+        let first = await search("zk")
+        XCTAssertEqual(store.visibleRows.count, items.count)
+        print("ZAP_BENCH clipboard_long_first_ms=\(first)")
+        var typed = [Double](), backspaced = [Double]()
+        for i in 0..<23 {
+            let prefix = "zk-\(100 + i % 16)"
+            _ = await search(prefix)
+            let ids = store.visibleRows.map(\.id)
+            let matches = store.visibleRows.map(\.match)
+            let ticket = 1000 + (i % 16) * 10 + i / 16
+            typed.append(await search("zk-\(ticket)"))
+            XCTAssertEqual(store.visibleRows.first?.id, items[ticket - 1000].id)
+            backspaced.append(await search(prefix))
+            XCTAssertEqual(store.visibleRows.map(\.id), ids)
+            XCTAssertEqual(store.visibleRows.map(\.match), matches)
+        }
+        report("clipboard_long_typed", typed)
+        report("clipboard_long_backspace", backspaced)
+    }
+
     func testClipboardMutationsWithActiveQuery() async throws {
         let directory = try makeHistory()
         defer { try? FileManager.default.removeItem(at: directory) }

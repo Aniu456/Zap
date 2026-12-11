@@ -57,11 +57,19 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private var activeDisplay: CGDirectDisplayID?
     private var dragStart: CGPoint?
     private var selection: CGRect?
-    private var crop: CGImage?
+    private var crop: CGImage? {
+        didSet {
+            if oldValue !== crop {
+                previewMosaics.removeAll()
+                mosaicPatches.removeAll()
+                preview = nil
+            }
+        }
+    }
     private var cachedRender: (base: CGImage, marks: [CaptureMark], image: CGImage)?
     private var previewMosaics: [CaptureMark] = []
     private var preview: CaptureMosaicPreview?
-    private var mosaicPatches: [CaptureRenderer.MosaicPatch?] = []
+    private var mosaicPatches: [(mark: CaptureMark, patch: CaptureRenderer.MosaicPatch?)] = []
     private var marks: [CaptureMark] = []
     private var undoStack: [[CaptureMark]] = []
     private var redoStack: [[CaptureMark]] = []
@@ -596,7 +604,7 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         if let cachedRender, cachedRender.base === crop, cachedRender.marks == marks {
             rendered = cachedRender.image
         } else {
-            guard let image = CaptureRenderer.render(base: crop, marks: marks) else {
+            guard let image = CaptureRenderer.render(base: crop, marks: marks, mosaicPreview: preview) else {
                 logger.error("Capture rendering failed")
                 return nil
             }
@@ -623,15 +631,35 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
     private func refreshPreview() {
         guard let crop else { return }
         let mosaics = marks.filter { if case .mosaic = $0 { return true }; return false }
-        guard mosaics != previewMosaics else { return }
-        let shared = zip(mosaics, previewMosaics).prefix { $0 == $1 }.count
-        mosaicPatches.removeLast(mosaicPatches.count - shared)
-        for mark in mosaics.dropFirst(shared) {
-            guard case .mosaic(let rect) = mark else { continue }
-            mosaicPatches.append(CaptureRenderer.mosaicPatch(base: crop, rect: rect, after: mosaicPatches.compactMap { $0 }))
+        guard mosaics != previewMosaics else {
+            if redoStack.isEmpty { mosaicPatches.removeLast(mosaicPatches.count - mosaics.count) }
+            return
+        }
+        let shared = zip(mosaics, mosaicPatches).prefix { $0 == $1.mark }.count
+        var visible = mosaicPatches.prefix(shared).compactMap(\.patch)
+        if shared < mosaics.count {
+            // Overlapping patches depend on every preceding mosaic.
+            mosaicPatches.removeLast(mosaicPatches.count - shared)
+            for mark in mosaics.dropFirst(shared) {
+                guard case .mosaic(let rect) = mark else { continue }
+                let patch = CaptureRenderer.mosaicPatch(base: crop, rect: rect, after: visible)
+                mosaicPatches.append((mark, patch))
+                if let patch { visible.append(patch) }
+            }
+        } else if mosaicPatches.count > shared {
+            // Keep only as much redo history as fits alongside the active preview.
+            var remaining = redoStack.isEmpty ? 0 : 32 * 1024 * 1024
+            for i in shared..<mosaicPatches.count {
+                guard let image = mosaicPatches[i].patch?.image else { continue }
+                remaining -= image.bytesPerRow * image.height
+                if remaining < 0 {
+                    mosaicPatches.removeLast(mosaicPatches.count - i)
+                    break
+                }
+            }
         }
         previewMosaics = mosaics
-        preview = mosaics.isEmpty ? nil : CaptureMosaicPreview(patches: mosaicPatches.compactMap { $0 })
+        preview = mosaics.isEmpty ? nil : CaptureMosaicPreview(patches: visible)
     }
 
     private func mark(from start: CGPoint, to end: CGPoint) -> CaptureMark? {

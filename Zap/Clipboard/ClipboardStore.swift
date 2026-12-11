@@ -14,16 +14,19 @@ private final class ClipboardSearchText {
     let text: String
     let originalText: String?
     let kind: ClipboardItem.Kind
-    let characterCount: Int
-    let alphabet: FuzzyMatcher.Alphabet?
+    let longCandidate: FuzzyMatcher.LongCandidate?
 
     init(_ item: ClipboardItem) {
         originalText = item.text
         kind = item.kind
         text = item.searchableText
-        characterCount = text.count
         // Short titles are cheaper to scan directly.
-        alphabet = text.utf8.count >= 256 ? FuzzyMatcher.Alphabet(text) : nil
+        longCandidate = text.utf8.count >= 256 ? FuzzyMatcher.LongCandidate(text) : nil
+    }
+
+    func match(_ query: FuzzyMatcher.PreparedQuery) -> FuzzyMatch? {
+        if let longCandidate { return longCandidate.match(query) }
+        return FuzzyMatcher.match(query: query, candidate: text)
     }
 }
 
@@ -34,6 +37,7 @@ final class ClipboardStore: ObservableObject {
     @Published private(set) var items: [ClipboardItem] = [] {
         didSet {
             cachedRanking = nil
+            recentSearches.removeAll()
             if !searchQuery.isEmpty { updateSearch(from: oldValue) }
         }
     }
@@ -322,6 +326,7 @@ final class ClipboardStore: ObservableObject {
     }
 
     private var searchQuery = ""
+    private var recentSearches: [(query: String, rows: [RankedClip])] = []
     private(set) var searchTask: Task<Void, Never>?
     private var searchWorker: Task<[RankedClip], Never>?
     private var searchVersion = 0
@@ -339,6 +344,10 @@ final class ClipboardStore: ObservableObject {
         searchTask?.cancel()
         searchTask = nil
         searchQuery = trimmed
+        if let cached = recentSearches.first(where: { $0.query == trimmed }) {
+            searchRows = cached.rows
+            return
+        }
         searchRows = []
         if !trimmed.isEmpty { startSearch(changed: items) }
     }
@@ -362,15 +371,20 @@ final class ClipboardStore: ObservableObject {
         let worker = Task.detached(priority: .userInitiated) { [query = searchQuery, cache = searchCache()] in
             let prior = await previous?.value ?? baseline
             guard !Task.isCancelled else { return [] as [RankedClip] }
+            let matches = Self.matchingRows(changed, matching: query, cache: cache)
+            if prior.isEmpty { return matches }
             let changedIDs = Set(changed.map(\.id))
-            return prior.filter { !changedIDs.contains($0.id) }
-                + Self.computeRanking(changed, matching: query, cache: cache)
+            return prior.filter { !changedIDs.contains($0.id) } + matches
         }
         searchWorker = worker
         searchTask = Task { [weak self] in
             let rows = await worker.value
             guard let self, !Task.isCancelled, version == searchVersion else { return }
             searchRows = currentRows(from: rows)
+            if searchQuery.utf8.count <= 128 {
+                recentSearches.append((searchQuery, searchRows))
+                if recentSearches.count > 6 { recentSearches.removeFirst() }
+            }
             searchWorker = nil
             searchTask = nil
         }
@@ -392,14 +406,14 @@ final class ClipboardStore: ObservableObject {
                 RankedClip(item: $0, match: FuzzyMatch(score: 0, indices: []))
             }
         } else {
-            rows = Self.computeRanking(items, matching: trimmed, cache: searchCache())
+            rows = Self.matchingRows(items, matching: trimmed, cache: searchCache()).sorted(by: Self.precedes)
         }
         cachedRanking = (trimmed, rows)
         return rows
     }
 
-    private nonisolated static func computeRanking(_ items: [ClipboardItem], matching trimmed: String,
-                                                  cache: NSCache<NSUUID, ClipboardSearchText>) -> [RankedClip] {
+    private nonisolated static func matchingRows(_ items: [ClipboardItem], matching trimmed: String,
+                                                 cache: NSCache<NSUUID, ClipboardSearchText>) -> [RankedClip] {
         let query = FuzzyMatcher.PreparedQuery(trimmed)
         return items.compactMap { item in
             guard !Task.isCancelled else { return nil }
@@ -409,15 +423,13 @@ final class ClipboardStore: ObservableObject {
                 candidate = cached
             } else {
                 candidate = ClipboardSearchText(item)
-                cache.setObject(candidate, forKey: key, cost: candidate.text.utf8.count)
+                cache.setObject(candidate, forKey: key, cost: candidate.longCandidate?.estimatedCost ?? candidate.text.utf8.count)
             }
-            let match = candidate.alphabet?.mayMatch(query) == false ? nil
-                : FuzzyMatcher.match(query: query, candidate: candidate.text, characterCount: candidate.characterCount)
+            let match = candidate.match(query)
             let ocrHit = match == nil && item.matchesRecognizedText(trimmed)
             guard let match = match ?? (ocrHit ? FuzzyMatch(score: 1, indices: []) : nil) else { return nil }
             return RankedClip(item: item, match: match)
         }
-        .sorted(by: precedes)
     }
 
     private nonisolated static func precedes(_ lhs: RankedClip, _ rhs: RankedClip) -> Bool {

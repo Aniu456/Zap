@@ -7,6 +7,7 @@ final class AccessibilityPermission: ObservableObject {
 
     @Published private(set) var isTrusted: Bool
 
+    private let backgroundCheck = BackgroundPermissionCheck()
     private var observers: [NSObjectProtocol] = []
 
     private init() {
@@ -19,7 +20,15 @@ final class AccessibilityPermission: ObservableObject {
     }
 
     func refresh() {
-        let trusted = AXIsProcessTrusted()
+        backgroundCheck.cancel()
+        update(AXIsProcessTrusted())
+    }
+
+    func refreshInBackground() {
+        backgroundCheck.schedule(read: { AXIsProcessTrusted() }, publish: update)
+    }
+
+    private func update(_ trusted: Bool) {
         if trusted != isTrusted {
             isTrusted = trusted
         }
@@ -56,7 +65,7 @@ final class AccessibilityPermission: ObservableObject {
     private func observeExternalChanges() {
         let refreshNow: @Sendable (Notification) -> Void = { _ in
             Task { @MainActor in
-                AccessibilityPermission.shared.refresh()
+                AccessibilityPermission.shared.refreshInBackground()
             }
         }
         observers.append(
@@ -91,7 +100,7 @@ final class AccessibilityPermission: ObservableObject {
             ) { _ in
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                     Task { @MainActor in
-                        AccessibilityPermission.shared.refresh()
+                        AccessibilityPermission.shared.refreshInBackground()
                     }
                 }
             }

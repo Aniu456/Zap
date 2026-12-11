@@ -2,7 +2,7 @@ import AppKit
 import ImageIO
 
 enum CaptureRenderer {
-    static func render(base: CGImage, marks: [CaptureMark]) -> CGImage? {
+    static func render(base: CGImage, marks: [CaptureMark], mosaicPreview: CaptureMosaicPreview? = nil) -> CGImage? {
         if marks.isEmpty { return base }
         let width = base.width
         let height = base.height
@@ -15,10 +15,22 @@ enum CaptureRenderer {
         context.interpolationQuality = .none
         context.draw(base, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        for mark in marks {
-            if case .mosaic(let rect) = mark {
-                pixelate(context: context, imageWidth: width, imageHeight: height, rect: rect)
+        let mosaics = marks.compactMap { mark -> CGRect? in
+            if case .mosaic(let rect) = mark { return rect }
+            return nil
+        }
+        if let mosaicPreview, mosaicPreview.patches.count == mosaics.count {
+            // The session preview includes all preceding overlaps. Copy also preserves alpha.
+            context.saveGState()
+            context.setBlendMode(.copy)
+            for patch in mosaicPreview.patches {
+                let rect = patch.rect
+                context.draw(patch.image, in: CGRect(x: rect.minX, y: CGFloat(height) - rect.maxY,
+                                                     width: rect.width, height: rect.height))
             }
+            context.restoreGState()
+        } else {
+            for rect in mosaics { pixelate(context: context, imageWidth: width, imageHeight: height, rect: rect) }
         }
 
         context.saveGState()

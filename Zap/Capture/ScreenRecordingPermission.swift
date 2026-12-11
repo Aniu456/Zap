@@ -7,6 +7,7 @@ final class ScreenRecordingPermission: ObservableObject {
 
     @Published private(set) var isTrusted: Bool
 
+    private let backgroundCheck = BackgroundPermissionCheck()
     private var observers: [NSObjectProtocol] = []
 
     private init() {
@@ -19,7 +20,15 @@ final class ScreenRecordingPermission: ObservableObject {
     }
 
     func refresh() {
-        let trusted = CGPreflightScreenCaptureAccess()
+        backgroundCheck.cancel()
+        update(CGPreflightScreenCaptureAccess())
+    }
+
+    func refreshInBackground() {
+        backgroundCheck.schedule(read: { CGPreflightScreenCaptureAccess() }, publish: update)
+    }
+
+    private func update(_ trusted: Bool) {
         if trusted != isTrusted {
             isTrusted = trusted
         }
@@ -27,6 +36,7 @@ final class ScreenRecordingPermission: ObservableObject {
 
     /// Shows the system prompt. The switch often stays off until the user turns it on.
     func prompt() {
+        backgroundCheck.cancel()
         let granted = CGRequestScreenCaptureAccess()
         isTrusted = granted || CGPreflightScreenCaptureAccess()
     }
@@ -40,7 +50,7 @@ final class ScreenRecordingPermission: ObservableObject {
     private func observeExternalChanges() {
         let refreshNow: @Sendable (Notification) -> Void = { _ in
             Task { @MainActor in
-                ScreenRecordingPermission.shared.refresh()
+                ScreenRecordingPermission.shared.refreshInBackground()
             }
         }
         observers.append(

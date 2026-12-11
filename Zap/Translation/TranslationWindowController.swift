@@ -59,6 +59,8 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
     private var mode: Mode = .idle
     private var presented = false
     private var composerText = ""
+    private var lastComposerHeight: CGFloat?
+    private var router = TranslationLanguages.Router()
     private var card: NSPopover?
     private var closingCard = false
     /// Kept for the life of the process so the translation session is not rebuilt every popover.
@@ -159,7 +161,7 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
     private func presentPopover(text: String, anchor: CGRect) {
         guard TranslationInput.hasContent(text) else { return }
         let pair = SettingsStore.shared.translationPair
-        let route = TranslationLanguages.route(for: text, pair: pair)
+        let route = router.route(for: text, pair: pair)
         if #available(macOS 15, *), !Self.useSystemPopover {
             presentCard(text: text, route: route, pair: pair, anchor: anchor)
             return
@@ -302,7 +304,7 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
 
     private func reveal(_ panel: TranslationPanel, generation: UUID, then: @escaping (TranslationPanel) -> Void) {
         presented = true
-        NSApp.activate()
+        if !NSApp.isActive { NSApp.activate() }
         panel.orderFrontRegardless()
         installKeyMonitor()
         // The click that opened the panel (menu item) is still in flight. Watch later clicks only.
@@ -314,8 +316,9 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
     }
 
     private func hide(returnFocus: Bool) {
-        let wasPresented = presented
         selectionTask?.cancel()
+        selectionTask = nil
+        guard presented else { return }
         presented = false
         mode = .idle
         generation = UUID()
@@ -328,7 +331,7 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
         removeMonitors()
         host?.rootView = TranslationSessionView(kind: .idle, generation: generation)
         panel?.orderOut(nil)
-        guard wasPresented, returnFocus else { return }
+        guard returnFocus else { return }
         guard NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier,
               let target = FrontmostTracker.shared.targetApp() else { return }
         NSApp.yieldActivation(to: target)
@@ -355,37 +358,47 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
     }
 
     private func placeComposer(mouse: CGPoint) {
-        place(size: CGSize(width: 320, height: 72), near: mouse)
+        place(size: CGSize(width: 320, height: 72), near: mouse, fittedHeight: lastComposerHeight)
     }
 
-    private func place(size: CGSize, near mouse: CGPoint) {
+    private func place(size: CGSize, near mouse: CGPoint, fittedHeight: CGFloat? = nil) {
         guard panel != nil else { return }
         let visible = (NSScreen.screens.first { $0.visibleFrame.contains(mouse) } ?? NSScreen.main)?.visibleFrame
             ?? CGRect(x: mouse.x - 160, y: mouse.y, width: 320, height: 80)
-        apply(TranslationAnchorGeometry.composerFrame(size: size, mouse: mouse, visible: visible))
+        let frame = TranslationAnchorGeometry.composerFrame(size: size, mouse: mouse, visible: visible)
+        if let fittedHeight {
+            apply(fittedFrame(frame, height: fittedHeight, within: visible))
+        } else {
+            apply(frame)
+        }
     }
 
     private func adjustFittedHeight() {
         guard mode == .compose || mode == .prompt, let panel, let host else { return }
         let previous = host.frame
-        host.frame.size.width = 320
+        if host.frame.width != 320 { host.frame.size.width = 320 }
         host.layoutSubtreeIfNeeded()
         let fitted = host.fittingSize
         if host.frame != previous { host.frame = previous }
         guard fitted.height.isFinite, fitted.height >= 36, fitted.height <= 260 else { return }
         let height = fitted.height.rounded()
+        if mode == .compose { lastComposerHeight = height }
         guard abs(panel.frame.height - height) > 1 else { return }
-        var frame = panel.frame
+        let screen = NSScreen.screens.first { $0.visibleFrame.intersects(panel.frame) } ?? NSScreen.main
+        apply(fittedFrame(panel.frame, height: height, within: screen?.visibleFrame))
+    }
+
+    private func fittedFrame(_ original: CGRect, height: CGFloat, within visibleFrame: CGRect?) -> CGRect {
+        var frame = original
         frame.origin.y += frame.height - height
         frame.size = CGSize(width: 320, height: height)
-        if let screen = NSScreen.screens.first(where: { $0.visibleFrame.intersects(frame) }) ?? NSScreen.main {
-            let visible = screen.visibleFrame.insetBy(dx: 4, dy: 4)
+        if let visible = visibleFrame?.insetBy(dx: 4, dy: 4) {
             if frame.maxY > visible.maxY { frame.origin.y = visible.maxY - frame.height }
             if frame.minY < visible.minY { frame.origin.y = visible.minY }
             if frame.maxX > visible.maxX { frame.origin.x = visible.maxX - frame.width }
             if frame.minX < visible.minX { frame.origin.x = visible.minX }
         }
-        apply(frame)
+        return frame
     }
 
     private func composerAnchorRect() -> CGRect? {
@@ -418,9 +431,9 @@ final class TranslationWindowController: NSObject, ObservableObject, NSPopoverDe
 
     private func apply(_ frame: CGRect) {
         guard let panel else { return }
-        panel.setFrame(frame, display: false)
+        if panel.frame != frame { panel.setFrame(frame, display: false) }
         chrome?.layoutSubtreeIfNeeded()
-        host?.frame = chrome?.bounds ?? host?.frame ?? .zero
+        if let chrome, let host, host.frame != chrome.bounds { host.frame = chrome.bounds }
     }
 
     private func composerPlainText() -> String {

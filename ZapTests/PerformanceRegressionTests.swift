@@ -5,6 +5,29 @@ import XCTest
 
 @MainActor
 final class PerformanceRegressionTests: XCTestCase {
+    func testCancelledPermissionReadCannotOverwriteNewerResult() async {
+        let check = BackgroundPermissionCheck()
+        let started = expectation(description: "First read started")
+        let published = expectation(description: "New permission published")
+        let stale = expectation(description: "Cancelled read published")
+        stale.isInverted = true
+        let release = DispatchSemaphore(value: 0)
+        check.schedule(read: {
+            started.fulfill()
+            _ = release.wait(timeout: .now() + 2)
+            return false
+        }, publish: { _ in stale.fulfill() })
+        await fulfillment(of: [started], timeout: 2)
+        check.cancel()
+        check.schedule(read: { true }, publish: { value in
+            XCTAssertTrue(value)
+            published.fulfill()
+        })
+        release.signal()
+        await fulfillment(of: [published], timeout: 2)
+        await fulfillment(of: [stale], timeout: 0.1)
+    }
+
     func testLatestSearchWinsAfterTypingAndHistoryChanges() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -228,5 +251,21 @@ final class PerformanceRegressionTests: XCTestCase {
         XCTAssertFalse(session.canvasState(for: 1)?.preview === preview)
         session.redo()
         XCTAssertEqual(session.canvasState(for: 1)?.marks, marks)
+        let restored = try XCTUnwrap(session.canvasState(for: 1)?.preview)
+        XCTAssertEqual(restored.patches.count, preview.patches.count)
+        XCTAssertTrue(zip(restored.patches, preview.patches).allSatisfy { $0.image === $1.image })
+
+        session.undo()
+        session.setTool(.mosaic)
+        session.mouseDown(displayID: 1, point: CGPoint(x: 300, y: 120))
+        session.mouseDragged(displayID: 1, point: CGPoint(x: 416, y: 194))
+        session.mouseUp(displayID: 1, point: CGPoint(x: 416, y: 194))
+        let branch = try XCTUnwrap(session.canvasState(for: 1)?.preview)
+        XCTAssertFalse(session.canRedo)
+        XCTAssertEqual(branch.patches.count, marks.count)
+        XCTAssertTrue(zip(branch.patches.dropLast(), preview.patches.dropLast()).allSatisfy { $0.image === $1.image })
+        let final = try XCTUnwrap(branch.patches.last)
+        XCTAssertFalse(final.image === preview.patches.last?.image)
+        XCTAssertNotEqual(final.rect, preview.patches.last?.rect)
     }
 }

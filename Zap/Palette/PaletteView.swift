@@ -7,8 +7,6 @@ struct PaletteView: View {
     @ObservedObject private var clipboard = ClipboardStore.shared
     @ObservedObject private var access = AccessibilityPermission.shared
     @ObservedObject private var settings = SettingsStore.shared
-    @State private var closingPreview: ClipboardItem?
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.displayScale) private var displayScale
     @Environment(\.colorScheme) private var colorScheme
 
@@ -113,29 +111,20 @@ struct PaletteView: View {
                     message: clipboard.items.isEmpty ? L10n.clipboardEmptyHint : nil
                 )
             } else {
-                let preview: ClipboardItem? = rows.first { $0.id == palette.previewID }?.item ?? rows[safeIndex(rows.count)].item
-                ClipboardSplitView(progress: preview == nil ? 0 : 1) {
+                let preview = rows.first { $0.id == palette.previewID }?.item ?? rows[safeIndex(rows.count)].item
+                ClipboardSplitView(progress: 1) {
                     scrollList(count: rows.count) { index in
                         let row = rows[index]
                         clipboardRow(index: index, item: row.item, indices: row.match.indices,
                             selected: palette.selectedClipIDs.isEmpty
-                                ? (preview?.id ?? rows[safeIndex(rows.count)].id) == row.id
+                                ? preview.id == row.id
                                 : palette.selectedClipIDs.contains(row.id))
                     }
                 } detail: {
-                    if let item = preview ?? closingPreview {
-                        ClipboardDetail(item: item, store: clipboard, palette: palette)
-                            .id(item.id)
-                            .overlay(alignment: .leading) { Divider() }
-                            .allowsHitTesting(preview != nil)
-                            .accessibilityHidden(preview == nil)
-                    }
+                    ClipboardDetail(item: preview, store: clipboard, palette: palette)
+                        .id(preview.id)
+                        .overlay(alignment: .leading) { Divider() }
                 }
-                .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: preview != nil)
-                .onChange(of: preview?.id, initial: true) { _, _ in
-                    if let preview { closingPreview = preview }
-                }
-                .onDisappear { closingPreview = nil }
             }
         }
         .onChange(of: rows.map(\.id)) { _, ids in palette.updateVisibleClips(ids) }
@@ -493,8 +482,9 @@ private struct PaletteSearchField: NSViewRepresentable {
     }
 
     func updateNSView(_ field: Field, context: Context) {
-        field.placeholderString = placeholder
-        field.textColor = NSColor(color)
+        if field.placeholderString != placeholder { field.placeholderString = placeholder }
+        let ink = NSColor(color)
+        if field.textColor != ink { field.textColor = ink }
         if field.stringValue != text { field.stringValue = text }
     }
 }
