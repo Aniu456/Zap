@@ -4,6 +4,11 @@ import AppKit
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let item: NSStatusItem
     private let updater: UpdateController
+    var frame: CGRect? { item.button?.window?.frame }
+
+    func showMenu(at point: NSPoint) {
+        item.menu?.popUp(positioning: nil, at: point, in: nil)
+    }
 
     init(updater: UpdateController) {
         self.updater = updater
@@ -23,6 +28,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        MenuBarOverflowController.shared.dismiss()
         menu.removeAllItems()
         menu.addItem(shortcutItem(L10n.openLauncher, action: #selector(openLauncher), chord: SettingsStore.shared.launcherHotkey))
         menu.addItem(shortcutItem(L10n.openClipboard, action: #selector(openClipboard), chord: SettingsStore.shared.clipboardHotkey))
@@ -32,6 +38,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                                            chord: SettingsStore.shared.translationHotkey)
             translation.target = TranslationWindowController.shared
             menu.addItem(translation)
+        }
+        if SettingsStore.shared.overflowEnabled {
+            menu.addItem(shortcutItem(L10n.overflowOpen, action: #selector(openOverflow),
+                                      chord: SettingsStore.shared.overflowHotkey))
         }
         menu.addItem(.separator())
 
@@ -97,6 +107,10 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func openCapture() {
         CaptureController.shared.begin()
+    }
+
+    @objc private func openOverflow() {
+        DispatchQueue.main.async { MenuBarOverflowController.shared.toggle() }
     }
 
     @objc private func openSettings() {

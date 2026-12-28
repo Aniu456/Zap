@@ -2,6 +2,71 @@ import XCTest
 @testable import Zap
 
 final class SpotlightShortcutTests: XCTestCase {
+    func testRecoveryAfterUnexpectedExitRestoresOnceAndKeepsOtherEdits() throws {
+        let domain = "ZapTests.Spotlight." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        var activations = 0
+        let spotlight = SpotlightShortcut(domain: domain) { activations += 1 }
+        let session = SpotlightRecovery()
+        try session.takeOver(defaults: defaults, spotlight: spotlight)
+        XCTAssertNil(try spotlight.commandSpaceEntry())
+        var keys = try XCTUnwrap(defaults.dictionary(forKey: "AppleSymbolicHotKeys"))
+        keys["65"] = ["enabled": false]
+        defaults.set(keys, forKey: "AppleSymbolicHotKeys")
+        let helper = try XCTUnwrap(UserDefaults(suiteName: domain))
+        try SpotlightRecovery.restore(id: session.id, defaults: helper, spotlight: spotlight)
+        try session.finish(defaults: defaults, spotlight: spotlight)
+        XCTAssertNotNil(try spotlight.commandSpaceEntry())
+        XCTAssertNotNil(defaults.dictionary(forKey: "AppleSymbolicHotKeys")?["65"])
+        XCTAssertEqual(activations, 2)
+    }
+
+    func testOldHelperCannotUndoANewerTransfer() throws {
+        let domain = "ZapTests.Spotlight." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let spotlight = SpotlightShortcut(domain: domain) {}
+        let old = SpotlightRecovery()
+        let current = SpotlightRecovery()
+        try old.takeOver(defaults: defaults, spotlight: spotlight)
+        try current.takeOver(defaults: defaults, spotlight: spotlight)
+        try SpotlightRecovery.restore(id: old.id, defaults: defaults, spotlight: spotlight)
+        XCTAssertNil(try spotlight.commandSpaceEntry())
+        try current.finish(defaults: defaults, spotlight: spotlight)
+        XCTAssertNotNil(try spotlight.commandSpaceEntry())
+    }
+
+    func testFailedHelperLaunchNeverDisablesSpotlight() throws {
+        let domain = "ZapTests.Spotlight." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let spotlight = SpotlightShortcut(domain: domain) { XCTFail("Must not edit system settings") }
+        let session = SpotlightRecovery()
+        XCTAssertThrowsError(try session.takeOver(defaults: defaults, spotlight: spotlight) { _ in
+            throw CocoaError(.executableNotLoadable)
+        })
+        try session.finish(defaults: defaults, spotlight: spotlight)
+        XCTAssertNotNil(try spotlight.commandSpaceEntry())
+    }
+
+    @MainActor
+    func testResumeAfterOlderBuildLeftSpotlightDisabled() throws {
+        let domain = "ZapTests.Spotlight." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))
+        defer { defaults.removePersistentDomain(forName: domain) }
+        let spotlight = SpotlightShortcut(domain: domain) {}
+        let first = SettingsStore(defaults: defaults, spotlight: spotlight) { _, _ in true }
+        first.useCommandSpace()
+        defaults.removeObject(forKey: SpotlightRecovery.originalKey)
+        let restarted = SettingsStore(defaults: defaults, spotlight: spotlight) { _, _ in true }
+        restarted.resumeSpotlightTransfer()
+        XCTAssertNil(try spotlight.commandSpaceEntry())
+        restarted.returnSpotlightOnQuit()
+        XCTAssertNotNil(try spotlight.commandSpaceEntry())
+        XCTAssertEqual(restarted.launcherHotkey, .commandSpace)
+    }
+
     func testTransferAndRestoreAcrossInstancesPreservesOtherShortcuts() throws {
         let domain = "ZapTests.Spotlight." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: domain))

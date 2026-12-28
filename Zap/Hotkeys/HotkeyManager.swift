@@ -23,22 +23,30 @@ final class HotkeyManager {
     static let clipboardID: UInt32 = 2
 
     private static let translationID: UInt32 = 4
+    private static let overflowID: UInt32 = 5
 
     private let signature: OSType = 0x5A617031 // 'Zap1'
     private var handler: EventHandlerRef?
     private var hotKeys: [UInt32: EventHotKeyRef] = [:]
     private var applications: [UInt32: LaunchableApp] = [:]
-    private var nextApplicationID: UInt32 = 5
+    private var nextApplicationID: UInt32 = 6
     private var started = false
     private var capturePress = CaptureHotkeyPressState()
 
     private init() {}
+
+    // Hosted tests use the same preferences as an installed copy of Zap.
+    private var isTestHost: Bool {
+        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
+            NSClassFromString("XCTestCase") != nil
+    }
 
     func start() {
         guard !started else { return }
         started = true
         installHandler()
         registerAll()
+        guard !isTestHost else { return }
         MainActor.assumeIsolated {
             SettingsStore.shared.resumeSpotlightTransfer()
         }
@@ -46,6 +54,7 @@ final class HotkeyManager {
 
     func stop() {
         unregisterAll()
+        guard !isTestHost else { return }
         MainActor.assumeIsolated {
             SettingsStore.shared.returnSpotlightOnQuit()
         }
@@ -72,6 +81,9 @@ final class HotkeyManager {
             if let chord = SettingsStore.shared.translationHotkey {
                 SettingsStore.shared.noteTranslationRegistration(ok: replaceTranslation(chord, previous: nil))
             }
+            if SettingsStore.shared.overflowEnabled {
+                SettingsStore.shared.registerOverflowHotkey()
+            }
             SettingsStore.shared.noteRegistration(
                 launcherOK: result.launcher,
                 clipboardOK: result.clipboard,
@@ -87,6 +99,10 @@ final class HotkeyManager {
     @discardableResult
     func replaceTranslation(_ chord: HotkeyChord?, previous: HotkeyChord?) -> Bool {
         replace(chord, previous: previous, id: Self.translationID)
+    }
+
+    func replaceOverflow(_ chord: HotkeyChord?, previous: HotkeyChord?) -> Bool {
+        replace(chord, previous: previous, id: Self.overflowID)
     }
 
     private func replace(_ chord: HotkeyChord?, previous: HotkeyChord?, id: UInt32) -> Bool {
@@ -185,7 +201,10 @@ final class HotkeyManager {
 
     @MainActor
     private static func perform(_ id: UInt32) {
+        if id != overflowID { MenuBarOverflowController.shared.dismiss() }
         switch id {
+        case overflowID:
+            MenuBarOverflowController.shared.toggle()
         case launcherID, clipboardID:
             guard !CaptureController.shared.reservesToolShortcuts else { return }
             if id == launcherID {

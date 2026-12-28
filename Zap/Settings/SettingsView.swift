@@ -100,6 +100,44 @@ struct SettingsView: View {
                 Text(L10n.hotkeys)
             }
 
+            Section {
+                if MenuBarOverflowController.isSupported {
+                    Toggle(L10n.overflowToggle, isOn: Binding(
+                        get: { settings.overflowEnabled },
+                        set: { enabled in
+                            HotkeyCapture.stopActive()
+                            settings.setOverflowEnabled(enabled)
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                    Text(L10n.overflowHelp)
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if settings.overflowEnabled {
+                        HStack {
+                            HotkeyRow(title: L10n.overflowOpen, chord: settings.overflowHotkey,
+                                      warning: settings.overflowWarning) { settings.setOverflowHotkey($0) }
+                            if settings.overflowHotkey != nil {
+                                Button("清除") {
+                                    HotkeyCapture.stopActive()
+                                    settings.setOverflowHotkey(nil)
+                                }
+                            }
+                        }
+                        if access.isTrusted {
+                            Button(L10n.overflowOpen) { MenuBarOverflowController.shared.toggle() }
+                        } else {
+                            Text(L10n.overflowPermission).font(.callout).foregroundStyle(.secondary)
+                            Button(L10n.grantAccess) { access.requestAccess() }
+                        }
+                    }
+                } else {
+                    Text(L10n.overflowNative).foregroundStyle(.secondary)
+                }
+            } header: {
+                Text(L10n.overflow)
+            }
+
             if #available(macOS 15, *) {
                 TranslationBetaSettings()
             }

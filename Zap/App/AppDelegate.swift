@@ -5,6 +5,7 @@ import AppKit
 @main
 enum ZapMain {
     static func main() {
+        if SpotlightRecovery.runIfRequested() { return }
         // AppDelegate is main-actor isolated. Creating it here keeps the
         // nonisolated entry point from calling that initializer directly.
         // `app.run()` retains the local for the life of the process; the
@@ -58,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = StatusItemController(updater: updaterController)
         FrontmostTracker.shared.start()
         AccessibilityPermission.shared.start()
+        if let statusItem { MenuBarOverflowController.shared.start(statusItem: statusItem) }
         ScreenRecordingPermission.shared.start()
         HotkeyManager.shared.start()
         AppIndex.shared.start()
@@ -102,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        MenuBarOverflowController.shared.stop()
         HotkeyManager.shared.stop()
         ClipboardStore.shared.flush()
         ClipboardStore.shared.discardPasteFiles()
@@ -109,6 +112,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         false
+    }
+
+    // Also reachable from Finder when the status item itself is behind the camera.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard !CaptureController.shared.reservesToolShortcuts else { return false }
+        SettingsWindowController.shared.show()
+        return false
     }
 
     private func installMainMenu() {
