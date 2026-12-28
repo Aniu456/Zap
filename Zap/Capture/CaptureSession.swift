@@ -124,6 +124,17 @@ final class CaptureSession: NSObject, NSTextFieldDelegate, CapturePresenting {
         makeOverlayFirstResponder()
     }
 
+    var canZoomPin: Bool {
+        pinCanvas != nil && acceptsEdits && dragStart == nil && textField == nil
+    }
+
+    func pinDidResize() {
+        guard let pinCanvas, selection != pinCanvas.bounds else { return }
+        // Marks stay in source pixels; only their mapping to the canvas changes.
+        selection = pinCanvas.bounds
+        pinCanvas.invalidateCanvas()
+    }
+
     func cancel() { cancel(reason: "controller") }
 
     func cancel(reason: String) {

@@ -6,6 +6,7 @@ final class PinWindowController: NSObject, NSMenuDelegate {
     let window: PinWindow
     private let baseSize: NSSize
     private var scale: CGFloat = 1
+    private var pinch: (scale: CGFloat, frame: NSRect, point: NSPoint)?
     var onClose: (() -> Void)?
 
     private var snapshot: CaptureSession.PinSnapshot
@@ -32,6 +33,7 @@ final class PinWindowController: NSObject, NSMenuDelegate {
         window.hasShadow = true
         window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
+        window.onScroll = { [weak self] event in self?.scrollZoom(event) }
         showPin()
         window.setFrame(screenFrame, display: true)
         window.orderFrontRegardless()
@@ -39,13 +41,13 @@ final class PinWindowController: NSObject, NSMenuDelegate {
 
     private func showPin() {
         let view = PinContentView(image: snapshot.image, rendered: snapshot.rendered)
-        view.menu = optionsMenu
         window.isMovableByWindowBackground = true
         view.onClose = { [weak self] in self?.close() }
         window.acceptsMouseMovedEvents = true
         view.onScale = { [weak self] factor in self?.scale(by: factor) }
         view.onResetScale = { [weak self] in self?.scale(to: 1) }
         window.contentView = view
+        configureContent(view)
     }
 
     private func edit() -> CaptureSession {
@@ -66,8 +68,14 @@ final class PinWindowController: NSObject, NSMenuDelegate {
         editor = session
         window.isMovableByWindowBackground = false
         session.editPin(snapshot, in: window)
-        window.contentView?.menu = optionsMenu
+        if let view = window.contentView { configureContent(view) }
         return session
+    }
+
+    private func configureContent(_ view: NSView) {
+        pinch = nil
+        view.menu = optionsMenu
+        view.addGestureRecognizer(NSMagnificationGestureRecognizer(target: self, action: #selector(magnify(_:))))
     }
 
     private func makeMenu() -> NSMenu {
@@ -169,26 +177,69 @@ final class PinWindowController: NSObject, NSMenuDelegate {
         onClose?()
     }
 
+    @objc private func magnify(_ gesture: NSMagnificationGestureRecognizer) {
+        guard gesture.view === window.contentView else { return }
+        updatePinch(gesture.state, magnification: gesture.magnification, at: gesture.location(in: nil))
+    }
+
+    func updatePinch(_ state: NSGestureRecognizer.State, magnification: CGFloat, at point: NSPoint) {
+        switch state {
+        case .began:
+            pinch = (scale, window.frame, point)
+        case .changed, .ended:
+            break
+        default:
+            pinch = nil
+            return
+        }
+        defer { if state == .ended { pinch = nil } }
+        guard let pinch else { return }
+        // AppKit reports cumulative magnification. Keep the original point
+        // fixed even as resizing changes the window's local coordinate system.
+        scale(to: pinch.scale * (1 + magnification), from: pinch.frame, at: pinch.point)
+    }
+
+    private func scrollZoom(_ event: NSEvent) {
+        guard pinch == nil, event.momentumPhase.isEmpty, !event.phase.contains(.cancelled) else { return }
+        let dy = event.scrollingDeltaY
+        guard dy.isFinite, dy != 0 else { return }
+        let precise = event.hasPreciseScrollingDeltas
+        if precise && abs(event.scrollingDeltaX) > abs(dy) { return }
+        // Trackpads report pixels, conventional wheels report lines.
+        let step = min(0.3, max(-0.3, dy * (precise ? 0.003 : 0.03)))
+        scale(to: scale * exp(step), at: event.locationInWindow)
+    }
+
     private func scale(by factor: CGFloat) {
         scale(to: scale * factor)
     }
 
-    private func scale(to next: CGFloat) {
-        guard next.isFinite else { return }
+    private func scale(to next: CGFloat, from start: NSRect? = nil, at point: NSPoint? = nil) {
+        guard next.isFinite, window.attachedSheet == nil, editor?.canZoomPin != false else { return }
         let clamped = min(4, max(0.25, next))
-        guard abs(clamped - scale) > 0.001 else { return }
-        let center = CGPoint(x: window.frame.midX, y: window.frame.midY)
+        guard clamped != scale else { return }
+        let frame = start ?? window.frame
+        guard frame.width > 0, frame.height > 0 else { return }
+        let anchor = point ?? NSPoint(x: frame.width / 2, y: frame.height / 2)
+        guard anchor.x.isFinite, anchor.y.isFinite else { return }
         let size = NSSize(width: baseSize.width * clamped, height: baseSize.height * clamped)
-        let origin = NSPoint(x: center.x - size.width / 2, y: center.y - size.height / 2)
+        let origin = NSPoint(x: frame.minX + anchor.x * (1 - size.width / frame.width),
+                             y: frame.minY + anchor.y * (1 - size.height / frame.height))
         scale = clamped
         (window.contentView as? PinContentView)?.loupe.hide()
-        window.setFrame(NSRect(origin: origin, size: size), display: true)
+        window.setFrame(NSRect(origin: origin, size: size), display: false)
+        editor?.pinDidResize()
     }
 }
 
 final class PinWindow: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+    var onScroll: ((NSEvent) -> Void)?
+
+    override func scrollWheel(with event: NSEvent) {
+        onScroll?(event)
+    }
 }
 
 final class PinContentView: NSView {
@@ -296,20 +347,6 @@ final class PinContentView: NSView {
             return
         }
         if !picking { window?.performDrag(with: event) }
-    }
-
-    override func scrollWheel(with event: NSEvent) {
-        // Do not keep resizing after a trackpad gesture has ended.
-        guard event.momentumPhase.isEmpty else { return }
-        let delta = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 2
-        guard delta.isFinite, abs(delta) > 0.1 else { return }
-        let factor = exp(min(20, max(-20, delta)) * 0.015)
-        onScale?(factor)
-    }
-
-    override func magnify(with event: NSEvent) {
-        guard event.magnification.isFinite else { return }
-        onScale?(max(0.01, 1 + event.magnification))
     }
 
     @objc private func zoomIn() { onScale?(1.2) }

@@ -63,6 +63,49 @@ final class PinEditingTests: XCTestCase {
         return (PinWindowController(snapshot: snapshot, screenFrame: frame), mark, frame)
     }
 
+    func testTrackpadZoomKeepsPointerAndAnnotationCoordinates() throws {
+        let (pin, mark, frame) = try makePin()
+        defer { pin.close() }
+        let view = try XCTUnwrap(pin.window.contentView)
+        XCTAssertTrue(view.gestureRecognizers.contains { $0 is NSMagnificationGestureRecognizer })
+        let point = NSPoint(x: 20, y: 10)
+        pin.updatePinch(.began, magnification: 0, at: point)
+        pin.updatePinch(.changed, magnification: 0.5, at: point)
+        pin.updatePinch(.changed, magnification: 1, at: NSPoint(x: 30, y: 15))
+        pin.updatePinch(.ended, magnification: 1, at: NSPoint(x: 40, y: 20))
+        XCTAssertEqual(pin.window.frame, NSRect(x: 55, y: 80, width: 200, height: 100))
+
+        let menu = try XCTUnwrap(view.menu)
+        menu.performActionForItem(at: menu.indexOfItem(withTitle: L10n.toolBox))
+        let canvas = try XCTUnwrap(pin.window.contentView as? CaptureOverlayView)
+        XCTAssertTrue(canvas.gestureRecognizers.contains { $0 is NSMagnificationGestureRecognizer })
+        pin.updatePinch(.began, magnification: 0, at: NSPoint(x: 40, y: 20))
+        pin.updatePinch(.changed, magnification: -0.5, at: point)
+        pin.updatePinch(.ended, magnification: -0.5, at: point)
+        XCTAssertEqual(pin.window.frame, frame)
+        let state = try XCTUnwrap(canvas.session?.canvasState(for: canvas.displayID))
+        XCTAssertEqual(state.selection, NSRect(origin: .zero, size: frame.size))
+        XCTAssertEqual(state.marks, [mark])
+    }
+
+    func testPreciseScrollZoomIgnoresHorizontalSwipesAndMomentum() throws {
+        let (pin, _, frame) = try makePin()
+        defer { pin.close() }
+        let view = try XCTUnwrap(pin.window.contentView)
+        func scroll(x: Int32, y: Int32, momentum: Bool = false) throws {
+            let cg = try XCTUnwrap(CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2,
+                                           wheel1: y, wheel2: x, wheel3: 0))
+            if momentum { cg.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 1) }
+            view.scrollWheel(with: try XCTUnwrap(NSEvent(cgEvent: cg)))
+        }
+        try scroll(x: 30, y: 2)
+        try scroll(x: 0, y: 20, momentum: true)
+        XCTAssertEqual(pin.window.frame, frame)
+        try scroll(x: 0, y: 20)
+        XCTAssertGreaterThan(pin.window.frame.width, frame.width)
+        XCTAssertLessThan(pin.window.frame.width, frame.width * 1.1)
+    }
+
     func testSavingUsesTheOriginatingPinBeforeAndDuringEditing() async throws {
         let (pin, _, _) = try makePin()
         defer { pin.close() }
