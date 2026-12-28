@@ -76,6 +76,21 @@ final class LauncherIndexPerformanceTests: XCTestCase {
         XCTAssertEqual(index.visibleRows.map(\.match.indices), [[0, 1, 2], []])
     }
 
+    func testPrefixPruningKeepsRecoverableNamesAndReopensAtTwoEdits() async {
+        let apps = ["abc", "abcdefgh", "Unrelated"].map {
+            LaunchableApp(name: $0, bundleName: nil, path: "/Fixture/\($0).app", bundleIdentifier: nil)
+        }
+        let index = AppIndex()
+        await index.installCatalog(apps)
+        for query in ["zab", "zabc", "xycdefg", "xycdefgh"] {
+            index.search(query)
+            await index.waitForResults()
+            let expected = reference(apps, query)
+            XCTAssertEqual(index.visibleRows.map(\.id), expected.map(\.id), query)
+            XCTAssertEqual(index.visibleRows.map(\.match), expected.map(\.match), query)
+        }
+    }
+
     func testSavedAliasesRoundTripAndLegacySnapshotFallback() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

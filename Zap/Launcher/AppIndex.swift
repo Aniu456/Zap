@@ -38,7 +38,6 @@ private struct LauncherSearchIndex: Sendable {
     }
 
     let entries: [Entry]
-    let candidateCount: Int
 
     init(apps: [LaunchableApp], savedAliases: [String: [String]]?, previous: LauncherSearchIndex?) {
         let reusable = Dictionary((previous?.entries ?? []).map { ($0.app, $0) }, uniquingKeysWith: { first, _ in first })
@@ -56,7 +55,6 @@ private struct LauncherSearchIndex: Sendable {
             }
             return Entry(app: app, name: .init(app.name), aliases: aliases.map(FuzzyMatcher.PreparedCandidate.init))
         }
-        candidateCount = entries.reduce(0) { $0 + 1 + $1.aliases.count }
     }
 
     var aliasesByPath: [String: [String]] {
@@ -66,29 +64,47 @@ private struct LauncherSearchIndex: Sendable {
     struct Search: Sendable {
         let query: FuzzyMatcher.PreparedQuery
         let rows: [RankedApp]
-        let states: [FuzzyMatcher.PrefixState]
+        // Catalog order, independent of the score-sorted display rows.
+        let candidates: [Int]
+        let states: [FuzzyMatcher.PrefixState] // name followed by aliases for each candidate
     }
 
     func ranked(_ query: FuzzyMatcher.PreparedQuery, extending prefix: Search?) -> Search {
+        // A subsequence or substring within the same edit limit must also
+        // match its prefix. Reopen the catalog when more typos become legal.
+        let prior = prefix?.query.editLimit == query.editLimit ? prefix : nil
         var rows: [RankedApp] = []
+        var candidates: [Int] = []
         var states: [FuzzyMatcher.PrefixState] = []
-        states.reserveCapacity(candidateCount)
-        for entry in entries {
+        var offset = 0
+        for slot in 0..<(prior?.candidates.count ?? entries.count) {
             guard !Task.isCancelled else { break }
-            let (name, nameState) = entry.name.match(query, extending: prefix?.states[states.count])
+            let index = prior?.candidates[slot] ?? slot
+            let entry = entries[index]
+            let start = states.count
+            let (name, nameState) = entry.name.match(query, extending: prior?.states[offset])
+            offset += 1
             states.append(nameState)
             var best = name?.score
+            var retry = entry.name.needsWholeNameRetry(after: query)
             for alias in entry.aliases {
-                let (match, state) = alias.match(query, extending: prefix?.states[states.count])
+                let (match, state) = alias.match(query, extending: prior?.states[offset])
+                offset += 1
                 states.append(state)
                 if let score = match?.score { best = max(best ?? score, score) }
+                if alias.needsWholeNameRetry(after: query) { retry = true }
             }
             if let best {
                 rows.append(RankedApp(app: entry.app, match: FuzzyMatch(score: best, indices: name?.indices ?? [])))
+            } else if !retry {
+                states.removeSubrange(start...)
+                continue
             }
+            candidates.append(index)
         }
         // Stable sorting keeps the catalog's localized alphabetical order for ties.
-        return Search(query: query, rows: rows.sorted { $0.match.score > $1.match.score }, states: states)
+        rows.sort { $0.match.score > $1.match.score }
+        return Search(query: query, rows: rows, candidates: candidates, states: states)
     }
 
 }
@@ -145,7 +161,7 @@ final class AppIndex: ObservableObject {
                 scanInFlight = false
                 rescan()
             } else {
-                await apply(Task.detached(priority: .utility) { await AppScanner.scan() }.value)
+                await apply(Task.detached(priority: .utility) { await AppScanner.scan(whenIdle: false) }.value)
                 initialLoad = nil
                 isScanning = false
             }
@@ -201,6 +217,10 @@ final class AppIndex: ObservableObject {
         visibleRows = result.rows
     }
 
+    func cachedIcon(for app: LaunchableApp) -> NSImage? {
+        icons.object(forKey: app.path as NSString)
+    }
+
     func loadIcon(for app: LaunchableApp) async -> NSImage {
         let key = app.path as NSString
         if let cached = icons.object(forKey: key) { return cached }
@@ -242,12 +262,12 @@ final class AppIndex: ObservableObject {
         guard !scanInFlight else { return }
         rescanRequested = false
         scanInFlight = true
-        if apps.isEmpty {
-            isScanning = true
-        }
+        let hasCatalog = !apps.isEmpty
+        if !hasCatalog { isScanning = true }
         Task {
-            await InteractionActivity.waitForQuiet()
-            let found = await Task.detached(priority: .background) { await AppScanner.scan() }.value
+            let found = await Task.detached(priority: hasCatalog ? .background : .utility) {
+                await AppScanner.scan(whenIdle: hasCatalog)
+            }.value
             await apply(found)
         }
     }
@@ -370,7 +390,10 @@ enum AppScanner {
         return roots.filter { seen.insert($0.resolvingSymlinksInPath().path).inserted }
     }
 
-    static func scan() async -> [LaunchableApp] {
+    static func scan(whenIdle: Bool) async -> [LaunchableApp] {
+        // Only maintenance can wait for input to stop. Without a catalog the
+        // user's query and any queued Return are waiting on this very scan.
+        if whenIdle { await InteractionActivity.waitForQuiet() }
         // Read independent bundle metadata in a bounded number of background tasks.
         let urls = applicationCandidates()
         let chunkSize = max(1, (urls.count + 3) / 4)
@@ -380,7 +403,7 @@ enum AppScanner {
                 group.addTask {
                     var found: [LaunchableApp] = []
                     for (offset, url) in chunk.enumerated() {
-                        if offset.isMultiple(of: 8) { await InteractionActivity.waitForQuiet() }
+                        if whenIdle && offset.isMultiple(of: 8) { await InteractionActivity.waitForQuiet() }
                         if let app = makeApp(url: url) { found.append(app) }
                     }
                     return found

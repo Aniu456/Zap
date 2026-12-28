@@ -14,10 +14,12 @@ enum FuzzyMatcher {
 
     struct PreparedQuery: Sendable {
         let characters: [Character]
+        let editLimit: Int
         fileprivate let asciiBits: [UInt8]?
 
         init(_ text: String) {
             characters = FuzzyMatcher.fold(text, dropWhitespace: true)
+            editLimit = FuzzyMatcher.allowedEdits(characters.count)
             let bits = characters.compactMap(\.asciiValue)
             asciiBits = bits.count == characters.count ? bits : nil
         }
@@ -41,7 +43,7 @@ enum FuzzyMatcher {
         }
 
         func mayMatch(_ query: PreparedQuery) -> Bool {
-            let budget = FuzzyMatcher.allowedEdits(query.characters.count)
+            let budget = query.editLimit
             var missing = 0
             if let bytes = query.asciiBits {
                 for byte in bytes {
@@ -98,10 +100,17 @@ enum FuzzyMatcher {
             compact = folded.filter { !$0.isWhitespace }
         }
 
+        /// At or beyond the name length we only score whole-name edits. A
+        /// missing suffix can still arrive, e.g. "zab" → "zabc" for "abc".
+        func needsWholeNameRetry(after query: PreparedQuery) -> Bool {
+            let length = query.characters.count
+            return compact.count <= length && length < compact.count + query.editLimit
+        }
+
         func match(_ query: PreparedQuery, extending prefix: PrefixState?) -> (FuzzyMatch?, PrefixState) {
             var state = prefix ?? PrefixState(exact: SubsequenceState())
             let letters = query.characters
-            let budget = FuzzyMatcher.allowedEdits(letters.count)
+            let budget = query.editLimit
             guard budget > 0 || state.exact != nil else { return (nil, state) }
             guard letters.count <= folded.count + budget, alphabet.mayMatch(query) else {
                 state.exact = nil

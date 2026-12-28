@@ -42,7 +42,7 @@ final class ClipboardStore: ObservableObject {
         }
     }
 
-    @Published private(set) var pasteboardItemID: UUID?
+    private(set) var pasteboardItemID: UUID?
     private var indexingImages = false
     private var failedOCRFiles = Set<String>()
     private let recognizedImages: NSCache<NSString, NSString> = {
@@ -57,6 +57,10 @@ final class ClipboardStore: ObservableObject {
     private var sources: [String: (name: String, icon: NSImage)] = [:]
 
     private var loadingSources: [String: Task<(String, NSImage)?, Never>] = [:]
+
+    func cachedSourceApp(_ bundleID: String) -> (name: String, icon: NSImage)? {
+        sources[bundleID]
+    }
 
     func sourceApp(_ bundleID: String) async -> (name: String, icon: NSImage)? {
         if let source = sources[bundleID] { return source }
@@ -330,10 +334,18 @@ final class ClipboardStore: ObservableObject {
     private(set) var searchTask: Task<Void, Never>?
     private var searchWorker: Task<[RankedClip], Never>?
     private var searchVersion = 0
-    @Published private var searchRows: [RankedClip] = []
+    private var historyVersion = 0
+    @Published private var searchRows: [RankedClip]?
+    @Published private(set) var isReplacingResults = false
+
+    /// Keep the mounted list and preview until the next result is ready. Only
+    /// visibleRows may be used for selection, deletion or paste.
+    var displayRows: [RankedClip] {
+        searchRows ?? ranked(matching: "")
+    }
 
     var visibleRows: [RankedClip] {
-        searchQuery.isEmpty ? ranked(matching: "") : searchRows
+        isReplacingResults ? [] : displayRows
     }
 
     func search(_ query: String) {
@@ -344,22 +356,27 @@ final class ClipboardStore: ObservableObject {
         searchTask?.cancel()
         searchTask = nil
         searchQuery = trimmed
-        if let cached = recentSearches.first(where: { $0.query == trimmed }) {
-            searchRows = cached.rows
-            return
+        let cached = recentSearches.first(where: { $0.query == trimmed })
+        if !trimmed.isEmpty, cached == nil {
+            if !isReplacingResults { isReplacingResults = true }
+            startSearch(changed: items)
+        } else {
+            searchRows = cached?.rows
+            if isReplacingResults { isReplacingResults = false }
         }
-        searchRows = []
-        if !trimmed.isEmpty { startSearch(changed: items) }
     }
 
     private func updateSearch(from oldItems: [ClipboardItem]) {
+        historyVersion &+= 1
         let previous = Dictionary(oldItems.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let changed = items.filter { item in
             guard let old = previous[item.id] else { return true }
             return old.kind != item.kind || old.text != item.text || old.recognizedText != item.recognizedText
         }
-        let invalidated = Set(changed.map(\.id))
-        searchRows = currentRows(from: searchRows.filter { !invalidated.contains($0.id) })
+        if !isReplacingResults, let rows = searchRows {
+            let invalidated = Set(changed.map(\.id))
+            searchRows = currentRows(from: rows.filter { !invalidated.contains($0.id) })
+        }
         if !changed.isEmpty { startSearch(changed: changed) }
     }
 
@@ -367,11 +384,14 @@ final class ClipboardStore: ObservableObject {
         searchVersion &+= 1
         let version = searchVersion
         let previous = searchWorker
-        let baseline = searchRows
+        let fullSearch = isReplacingResults && previous == nil
+        let history = historyVersion
+        let baseline = isReplacingResults ? [] : (searchRows ?? [])
         let worker = Task.detached(priority: .userInitiated) { [query = searchQuery, cache = searchCache()] in
             let prior = await previous?.value ?? baseline
             guard !Task.isCancelled else { return [] as [RankedClip] }
             let matches = Self.matchingRows(changed, matching: query, cache: cache)
+            if fullSearch { return matches.sorted(by: Self.precedes) }
             if prior.isEmpty { return matches }
             let changedIDs = Set(changed.map(\.id))
             return prior.filter { !changedIDs.contains($0.id) } + matches
@@ -380,9 +400,13 @@ final class ClipboardStore: ObservableObject {
         searchTask = Task { [weak self] in
             let rows = await worker.value
             guard let self, !Task.isCancelled, version == searchVersion else { return }
-            searchRows = currentRows(from: rows)
+            // Only incremental updates or a concurrent history change need a
+            // second pass to merge the latest contents, pin order and deletions.
+            let current = fullSearch && history == historyVersion ? rows : currentRows(from: rows)
+            searchRows = current
+            if isReplacingResults { isReplacingResults = false }
             if searchQuery.utf8.count <= 128 {
-                recentSearches.append((searchQuery, searchRows))
+                recentSearches.append((searchQuery, current))
                 if recentSearches.count > 6 { recentSearches.removeFirst() }
             }
             searchWorker = nil
@@ -714,8 +738,9 @@ final class ClipboardStore: ObservableObject {
         guard !items.contains(where: { $0.id != item.id && $0.kind == item.kind && $0.contentHash == item.contentHash }) else { return false }
         if item.imageFilename != original.imageFilename { deleteFiles(for: [original]) }
         guard let index = items.firstIndex(where: { $0.id == item.id }) else { return false }
-        items[index] = item
-        let update = ClipboardHistory.applyingLimits(items)
+        var edited = items
+        edited[index] = item
+        let update = ClipboardHistory.applyingLimits(edited)
         items = update.items
         deleteFiles(for: update.removed)
         save()

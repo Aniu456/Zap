@@ -2,27 +2,23 @@ import AppKit
 import SwiftUI
 
 struct PaletteView: View {
-    @ObservedObject private var palette = PaletteController.shared
-    @ObservedObject private var apps = AppIndex.shared
-    @ObservedObject private var clipboard = ClipboardStore.shared
-    @ObservedObject private var access = AccessibilityPermission.shared
-    @ObservedObject private var settings = SettingsStore.shared
-    @Environment(\.displayScale) private var displayScale
+    let palette: PaletteController
+    let apps: AppIndex
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
+        let colors = ZapSwatch.colors(dark: colorScheme == .dark)
         VStack(spacing: 0) {
-            searchRow
+            PaletteSearchRow(palette: palette, colors: colors)
             Divider().overlay(colors.separator)
-            resultList
-            if palette.mode == .clipboard, let warning = clipboard.limitWarning {
-                pinnedLimitBanner(L10n.clipboardLimitWarning(warning))
-            }
-            if palette.mode == .clipboard && !access.isTrusted {
-                permissionBanner
+            switch palette.mode {
+            case .launcher:
+                LauncherResults(palette: palette, apps: apps, colors: colors)
+            case .clipboard:
+                ClipboardResults(palette: palette, colors: colors)
             }
             Divider().overlay(colors.separator)
-            footer
+            PaletteFooter(palette: palette, colors: colors)
         }
         .frame(width: 640, height: 480)
         .background(colors.background)
@@ -30,10 +26,14 @@ struct PaletteView: View {
             RoundedRectangle(cornerRadius: PaletteChrome.radius, style: .continuous)
                 .strokeBorder(colors.separator, lineWidth: 1)
         )
-
     }
+}
 
-    private var searchRow: some View {
+private struct PaletteSearchRow: View {
+    @Bindable var palette: PaletteController
+    let colors: ZapColors
+
+    var body: some View {
         HStack(spacing: 10) {
             Image(systemName: palette.mode == .launcher ? "magnifyingglass" : "doc.on.clipboard")
                 .font(.system(size: 16, weight: .medium))
@@ -49,6 +49,7 @@ struct PaletteView: View {
                         .foregroundStyle(colors.secondary)
                 }
                 .buttonStyle(.plain)
+                .focusable(false)
             }
         }
         .padding(.horizontal, 16)
@@ -58,31 +59,31 @@ struct PaletteView: View {
     private var placeholder: String {
         palette.mode == .launcher ? L10n.searchApps : L10n.searchClipboard
     }
+}
 
-    @ViewBuilder
-    private var resultList: some View {
-        switch palette.mode {
-        case .launcher:
-            launcherList
-        case .clipboard:
-            clipboardList
-        }
-    }
+private struct LauncherResults: View {
+    let palette: PaletteController
+    @ObservedObject var apps: AppIndex
+    let colors: ZapColors
 
-    private var launcherList: some View {
+    var body: some View {
         let rows = apps.visibleRows
         let duplicates = apps.duplicateNames
-        return Group {
-            if rows.isEmpty {
-                emptyState(
-                    title: (apps.apps.isEmpty && apps.isScanning) || apps.hasPendingResults ? L10n.indexingApps : L10n.noAppMatch,
-                    message: nil
-                )
-            } else {
-                scrollList(count: rows.count) { index in
-                    let row = rows[index]
-                    resultButton(app: row.app, index: index, selected: safeIndex(rows.count) == index) {
-                        appIcon(row.app)
+        if rows.isEmpty {
+            PaletteEmptyState(
+                title: (apps.apps.isEmpty && apps.isScanning) || apps.hasPendingResults ? L10n.indexingApps : L10n.noAppMatch,
+                message: nil, colors: colors
+            )
+        } else {
+            PaletteList(palette: palette, count: rows.count) { index in
+                let row = rows[index]
+                Button {
+                    palette.clickLauncherRow(row.app, index: index)
+                } label: {
+                    HStack(spacing: 10) {
+                        PaletteLoadedIcon(id: row.app.path, symbol: "app", size: 28, cached: apps.cachedIcon(for: row.app)) {
+                            await apps.loadIcon(for: row.app)
+                        }
                         VStack(alignment: .leading, spacing: 2) {
                             highlighted(row.app.name, indices: row.match.indices)
                                 .lineLimit(1)
@@ -95,154 +96,193 @@ struct PaletteView: View {
                             }
                         }
                     }
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                    .background(LauncherHighlight(palette: palette, index: index, count: rows.count, color: colors.selection))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .onHover { inside in
+                    if inside && !apps.hasPendingResults { palette.selectHoveredRow(index) }
                 }
             }
         }
     }
 
+    private func locationHint(_ app: LaunchableApp) -> String {
+        if app.path.hasPrefix("/System/") { return L10n.systemLocation }
+        let parent = URL(fileURLWithPath: app.path).deletingLastPathComponent().lastPathComponent
+        if parent == "Applications" { return L10n.applicationsLocation }
+        return parent
+    }
+}
+
+/// Arrow keys and hover only invalidate the row backgrounds.
+private struct LauncherHighlight: View {
+    let palette: PaletteController
+    let index: Int
+    let count: Int
+    let color: Color
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(min(palette.selectedIndex, count - 1) == index ? color : .clear)
+    }
+}
+
+private struct ClipboardResults: View {
+    let palette: PaletteController
+    let colors: ZapColors
+    @ObservedObject private var clipboard = ClipboardStore.shared
+    @ObservedObject private var access = AccessibilityPermission.shared
+
+    var body: some View {
+        clipboardList
+        if let warning = clipboard.limitWarning {
+            pinnedLimitBanner(L10n.clipboardLimitWarning(warning))
+        }
+        if !access.isTrusted { permissionBanner }
+    }
+
     private var clipboardList: some View {
-        let rows = clipboard.visibleRows
+        let rows = clipboard.displayRows
         return Group {
             if rows.isEmpty && clipboard.searchTask != nil {
                 ProgressView().controlSize(.small).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if rows.isEmpty {
-                emptyState(
+                PaletteEmptyState(
                     title: clipboard.items.isEmpty ? L10n.clipboardEmpty : L10n.noClipMatch,
-                    message: clipboard.items.isEmpty ? L10n.clipboardEmptyHint : nil
+                    message: clipboard.items.isEmpty ? L10n.clipboardEmptyHint : nil, colors: colors
                 )
             } else {
-                let preview = rows.first { $0.id == palette.previewID }?.item ?? rows[safeIndex(rows.count)].item
                 ClipboardSplitView(progress: 1) {
-                    scrollList(count: rows.count) { index in
-                        let row = rows[index]
-                        clipboardRow(index: index, item: row.item, indices: row.match.indices,
-                            selected: palette.selectedClipIDs.isEmpty
-                                ? preview.id == row.id
-                                : palette.selectedClipIDs.contains(row.id))
+                    PaletteList(palette: palette, count: rows.count) { index in
+                        ClipboardResultRow(palette: palette, colors: colors, row: rows[index], index: index)
                     }
                 } detail: {
-                    ClipboardDetail(item: preview, store: clipboard, palette: palette)
-                        .id(preview.id)
+                    ClipboardPreview(palette: palette, rows: rows)
                         .overlay(alignment: .leading) { Divider() }
                 }
+                .disabled(clipboard.isReplacingResults)
             }
         }
-        .onChange(of: rows.map(\.id)) { _, ids in palette.updateVisibleClips(ids) }
-    }
-
-    private func scrollList<Row: View>(count: Int, @ViewBuilder row: @escaping (Int) -> Row) -> some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(0..<count, id: \.self) { index in
-                        row(index)
-                            .id(index)
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 6)
-                .background {
-                    CompactScrollbar()
-                }
-            }
-            .onChange(of: palette.query) { _, _ in proxy.scrollTo(0, anchor: .top) }
-            .onChange(of: palette.fieldToken) { _, _ in proxy.scrollTo(0, anchor: .top) }
-            .onReceive(palette.scrollRequests) { index in
-                guard count > 0 else { return }
-                proxy.scrollTo(min(index, count - 1), anchor: nil)
-            }
+        .onChange(of: clipboard.visibleRows.map(\.id)) { _, ids in
+            if palette.isPresented, palette.mode == .clipboard { palette.updateVisibleClips(ids) }
         }
     }
+}
 
-    private func resultButton<Content: View>(app: LaunchableApp, index: Int, selected: Bool, @ViewBuilder content: () -> Content) -> some View {
+private struct ClipboardPreview: View {
+    let palette: PaletteController
+    let rows: [RankedClip]
+
+    var body: some View {
+        let id = palette.previewID
+        let preview = rows.first { $0.id == id } ?? rows[min(palette.selectedIndex, rows.count - 1)]
+        ClipboardDetail(item: preview.item, selection: palette.orderedSelection, store: .shared, palette: palette)
+            .id(preview.id)
+    }
+}
+
+private struct ClipboardResultRow: View {
+    let palette: PaletteController
+    let colors: ZapColors
+    let row: RankedClip
+    let index: Int
+
+    var body: some View {
+        let item = row.item
+        let multi = !palette.selectedClipIDs.isEmpty
+        let selected = !multi
+            ? (palette.previewID.map { $0 == item.id } ?? (palette.selectedIndex == index))
+            : palette.selectedClipIDs.contains(item.id)
         Button {
-            palette.clickLauncherRow(app, index: index)
+            palette.clickClipboardRow(item, index: index, modifiers: NSEvent.modifierFlags)
         } label: {
             HStack(spacing: 10) {
-                content()
+                if selected && multi {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(colors.accent)
+                        .accessibilityHidden(true)
+                }
+                ClipboardRowLabel(row: row, colors: colors)
             }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(rowFill(selected: selected))
+            .frame(maxWidth: .infinity, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .focusable(false)
+        .padding(.horizontal, 8)
+        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(selected ? colors.selection : .clear))
         .onHover { inside in
-            if inside && !apps.hasPendingResults { palette.selectHoveredRow(index) }
+            if inside && palette.previewID == nil && !ClipboardStore.shared.isReplacingResults {
+                palette.selectHoveredRow(index)
+            }
         }
     }
+}
 
-    private func clipboardRow(index: Int, item: ClipboardItem, indices: [Int], selected: Bool) -> some View {
+private struct ClipboardRowLabel: View {
+    let row: RankedClip
+    let colors: ZapColors
+    @Environment(\.displayScale) private var displayScale
+
+    var body: some View {
+        let item = row.item
         let title = item.displayText
-        return ClipboardSource(bundleID: item.sourceBundleID) { source in
-            HStack(spacing: 8) {
-                Button {
-                    palette.clickClipboardRow(item, index: index, modifiers: NSEvent.modifierFlags)
-                } label: {
-                    HStack(spacing: 10) {
-                        if selected && !palette.selectedClipIDs.isEmpty {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(colors.accent)
-                                .accessibilityHidden(true)
-                        }
-                        clipIcon(item)
-                            .overlay(alignment: .bottomTrailing) {
-                                if let source {
-                                    Image(nsImage: source.icon)
-                                        .resizable().frame(width: 15, height: 15)
-                                        .background(colors.background, in: RoundedRectangle(cornerRadius: 3))
-                                        .help(source.name)
-                                }
-                            }
-                        VStack(alignment: .leading, spacing: 2) {
-                            highlighted(title, indices: indices)
-                                .lineLimit(1)
-                                .foregroundStyle(colors.primary)
-                            HStack(spacing: 6) {
-                                if let name = source?.name ?? item.sourceBundleID { Text(verbatim: name) }
-                                Text(RelativeTime.string(from: item.createdAt))
-                                if ClipboardPolicy.showsStoredSize(of: item) {
-                                    Text(DiskUsageFormat.bytes(item.byteCount))
-                                }
-                            }
-                            .font(.caption)
-                            .foregroundStyle(colors.secondary)
-                            .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        if item.pinnedAt != nil {
-                            Image(systemName: "pin.fill")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(colors.accent)
-                        }
+        let source = self.source
+        HStack(spacing: 10) {
+            clipIcon(item)
+                .overlay(alignment: .bottomTrailing) {
+                    if let source {
+                        Image(nsImage: source.icon)
+                            .resizable().frame(width: 15, height: 15)
+                            .background(colors.background, in: RoundedRectangle(cornerRadius: 3))
+                            .help(source.name)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44)
-                    .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
-
+            VStack(alignment: .leading, spacing: 2) {
+                highlighted(title, indices: row.match.indices)
+                    .lineLimit(1)
+                    .foregroundStyle(colors.primary)
+                HStack(spacing: 6) {
+                    if let name = source?.name ?? item.sourceBundleID { Text(verbatim: name) }
+                    Text(RelativeTime.string(from: item.createdAt))
+                    if ClipboardPolicy.showsStoredSize(of: item) {
+                        Text(DiskUsageFormat.bytes(item.byteCount))
+                    }
+                }
+                .font(.caption)
+                .foregroundStyle(colors.secondary)
+                .lineLimit(1)
             }
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-            .background(rowFill(selected: selected))
-            .onHover { inside in
-                if inside && palette.previewID == nil { palette.selectHoveredRow(index) }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if item.pinnedAt != nil {
+                Image(systemName: "pin.fill")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(colors.accent)
             }
+        }
+        .task(id: item.sourceBundleID) {
+            guard let id = item.sourceBundleID, source == nil else { return }
+            let loaded = await ClipboardStore.shared.sourceApp(id)
+            if !Task.isCancelled { loadedSource = loaded.map { (id, $0) } }
         }
     }
 
-    private func appIcon(_ app: LaunchableApp) -> some View {
-        PaletteLoadedIcon(id: app.path, symbol: "app", size: 28) {
-            await apps.loadIcon(for: app)
-        }
+    @State private var loadedSource: (id: String, app: (name: String, icon: NSImage))?
+
+    private var source: (name: String, icon: NSImage)? {
+        guard let id = row.item.sourceBundleID else { return nil }
+        if let loadedSource, loadedSource.id == id { return loadedSource.app }
+        return ClipboardStore.shared.cachedSourceApp(id)
     }
 
     @ViewBuilder
     private func clipIcon(_ item: ClipboardItem) -> some View {
         if item.kind == .image {
             PaletteLoadedIcon(id: "\(item.imageFilename ?? item.id.uuidString):\(displayScale)", symbol: "photo", size: 32, visibleOnly: true) {
-                await clipboard.loadThumbnail(for: item, scale: displayScale)
+                await ClipboardStore.shared.loadThumbnail(for: item, scale: displayScale)
             }
                 .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         } else {
@@ -253,26 +293,10 @@ struct PaletteView: View {
                 .background(colors.keycap, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
     }
+}
 
-    private func emptyState(title: String, message: String?) -> some View {
-        VStack(spacing: 6) {
-            Spacer()
-            Text(title)
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(colors.secondary)
-            if let message {
-                Text(message)
-                    .font(.caption)
-                    .foregroundStyle(colors.secondary)
-                    .multilineTextAlignment(.center)
-            }
-            Spacer()
-        }
-        .padding(.horizontal, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func pinnedLimitBanner(_ message: String) -> some View {
+private extension ClipboardResults {
+    func pinnedLimitBanner(_ message: String) -> some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(colors.warning)
@@ -286,7 +310,7 @@ struct PaletteView: View {
         .background(colors.warning.opacity(0.14))
     }
 
-    private var permissionBanner: some View {
+    var permissionBanner: some View {
         HStack(spacing: 8) {
             Image(systemName: "exclamationmark.circle.fill")
                 .foregroundStyle(colors.warning)
@@ -303,8 +327,14 @@ struct PaletteView: View {
         .padding(.vertical, 8)
         .background(colors.warning.opacity(0.14))
     }
+}
 
-    private var footer: some View {
+private struct PaletteFooter: View {
+    let palette: PaletteController
+    let colors: ZapColors
+    @ObservedObject private var settings = SettingsStore.shared
+
+    var body: some View {
         HStack(spacing: 12) {
             if palette.mode == .clipboard && !palette.selectedClipIDs.isEmpty {
                 Text(L10n.selectedCount(palette.selectedClipIDs.count))
@@ -356,8 +386,63 @@ struct PaletteView: View {
         }
         .font(.system(size: 11))
     }
+}
 
-    private func highlighted(_ source: String, indices: [Int]) -> Text {
+private struct PaletteList<Row: View>: View {
+    let palette: PaletteController
+    let count: Int
+    @ViewBuilder let row: (Int) -> Row
+    @State private var scrolled = false
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 2) {
+                    ForEach(0..<count, id: \.self) { index in
+                        row(index)
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background { CompactScrollbar() }
+                .onGeometryChange(for: Bool.self) { $0.frame(in: .scrollView).minY < 0 } action: {
+                    scrolled = $0
+                }
+            }
+            .onReceive(palette.scrollRequests) { index in
+                if index == 0 && !scrolled { return }
+                proxy.scrollTo(min(index, count - 1), anchor: index == 0 ? .top : nil)
+            }
+        }
+    }
+}
+
+private struct PaletteEmptyState: View {
+    let title: String
+    let message: String?
+    let colors: ZapColors
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Spacer()
+            Text(title)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(colors.secondary)
+            if let message {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(colors.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+private extension View {
+    func highlighted(_ source: String, indices: [Int]) -> Text {
         guard !indices.isEmpty else { return Text(source) }
         var result = AttributedString()
         var cursor = source.startIndex
@@ -384,28 +469,6 @@ struct PaletteView: View {
         result.append(AttributedString(source[cursor...]))
         return Text(result)
     }
-
-    private func locationHint(_ app: LaunchableApp) -> String {
-        if app.path.hasPrefix("/System/") { return L10n.systemLocation }
-        let parent = URL(fileURLWithPath: app.path).deletingLastPathComponent().lastPathComponent
-        if parent == "Applications" { return L10n.applicationsLocation }
-        return parent
-    }
-
-    private func safeIndex(_ count: Int) -> Int {
-        guard count > 0 else { return 0 }
-        return min(palette.selectedIndex, count - 1)
-    }
-
-    private var colors: ZapColors {
-        ZapSwatch.colors(dark: colorScheme == .dark)
-    }
-
-    private func rowFill(selected: Bool) -> some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(selected ? colors.selection : Color.clear)
-    }
-
 }
 
 /// Both panes follow one divider throughout the animation. The detail keeps its
@@ -452,7 +515,6 @@ private struct PaletteSearchField: NSViewRepresentable {
             super.viewDidMoveToWindow()
             guard let panel = window as? PalettePanel else { return }
             panel.searchField = self
-            if panel.isKeyWindow { panel.focusSearch() }
         }
     }
 
@@ -489,33 +551,23 @@ private struct PaletteSearchField: NSViewRepresentable {
     }
 }
 
-private struct ClipboardSource<Content: View>: View {
-    let bundleID: String?
-    @ViewBuilder let content: ((name: String, icon: NSImage)?) -> Content
-    @State private var source: (name: String, icon: NSImage)?
-
-    var body: some View {
-        content(source).task(id: bundleID) {
-            source = nil
-            guard let bundleID else { return }
-            let loaded = await ClipboardStore.shared.sourceApp(bundleID)
-            if !Task.isCancelled { source = loaded }
-        }
-    }
-}
-
 struct PaletteLoadedIcon: View {
     let id: String
     let symbol: String
     let size: CGFloat
     var visibleOnly = false
+    var cached: NSImage?
     let load: @MainActor () async -> NSImage?
     @State private var image: NSImage?
     @State private var loadedID: String?
     @State private var inViewport = false
 
     var body: some View {
-        if visibleOnly {
+        if let cached {
+            Image(nsImage: cached).resizable().scaledToFill()
+                .frame(width: size, height: size)
+                .clipped()
+        } else if visibleOnly {
             icon.onGeometryChange(for: Bool.self) { geometry in
                 guard let viewport = geometry.bounds(of: .scrollView) else { return false }
                 let local = geometry.frame(in: .scrollView)

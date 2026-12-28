@@ -3,8 +3,9 @@ import SwiftUI
 
 struct ClipboardDetail: View {
     let item: ClipboardItem
-    @ObservedObject var store: ClipboardStore
-    @ObservedObject var palette: PaletteController
+    let selection: [ClipboardItem]
+    let store: ClipboardStore
+    let palette: PaletteController
     @State private var draft = ""
     @State private var turns = 0
     @State private var saving = false
@@ -13,7 +14,6 @@ struct ClipboardDetail: View {
     @FocusState private var textFocused: Bool
 
     var body: some View {
-        let selection = palette.orderedSelection
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Spacer()

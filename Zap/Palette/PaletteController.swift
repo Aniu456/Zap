@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Combine
+import Observation
 import SwiftUI
 
 enum PaletteMode: String, Equatable {
@@ -9,13 +10,14 @@ enum PaletteMode: String, Equatable {
 }
 
 @MainActor
-final class PaletteController: ObservableObject {
+@Observable
+final class PaletteController {
     static let shared = PaletteController(launcher: .shared, openApp: AppIndex.shared.launch)
     private let launcher: AppIndex
     private let openApp: (LaunchableApp) -> Void
 
-    @Published var mode: PaletteMode = .launcher
-    @Published var query: String = "" {
+    private(set) var mode: PaletteMode = .launcher
+    var query: String = "" {
         didSet {
             guard query != oldValue else { return }
             InteractionActivity.mark()
@@ -25,17 +27,20 @@ final class PaletteController: ObservableObject {
             if mode == .clipboard {
                 closePreview()
                 ClipboardStore.shared.search(query)
-                updateVisibleClips(ClipboardStore.shared.visibleRows.map(\.id))
+                if isPresented, !ClipboardStore.shared.isReplacingResults {
+                    updateVisibleClips(ClipboardStore.shared.visibleRows.map(\.id))
+                }
             } else {
                 launcher.search(query)
             }
+            if isPresented { scrollRequests.send(0) }
         }
     }
     let scrollRequests = PassthroughSubject<Int, Never>()
-    @Published private(set) var selectedClipIDs: [UUID] = []
-    @Published private(set) var previewID: UUID?
-    @Published var editingClip = false
-    private var selectionAnchorID: UUID?
+    private(set) var selectedClipIDs: [UUID] = []
+    private(set) var previewID: UUID?
+    var editingClip = false
+    @ObservationIgnored private var selectionAnchorID: UUID?
 
     var orderedSelection: [ClipboardItem] {
         guard !selectedClipIDs.isEmpty else { return [] }
@@ -60,8 +65,8 @@ final class PaletteController: ObservableObject {
         selectedClipIDs = ids
         if previewID == nil || !ids.contains(previewID!) { previewID = ids.first }
     }
-    @Published var selectedIndex = 0
-    private var lastHoverLocation: NSPoint?
+    private(set) var selectedIndex = 0
+    @ObservationIgnored private var lastHoverLocation: NSPoint?
 
     func selectHoveredRow(_ index: Int) {
         let location = NSEvent.mouseLocation
@@ -69,15 +74,12 @@ final class PaletteController: ObservableObject {
         guard lastHoverLocation != location, selectedIndex != index else { return }
         selectedIndex = index
     }
-    @Published private(set) var isPresented = false
-    /// Scroll results back to the top on every presentation.
-    @Published private(set) var fieldToken = 0
-
-    private var pendingCommit: Task<Void, Never>?
-    private var pasteTask: Task<Void, Never>?
-    private var panel: PalettePanel?
-    private var keyMonitor: Any?
-    private var clickMonitor: Any?
+    @ObservationIgnored private(set) var isPresented = false
+    @ObservationIgnored private var pendingCommit: Task<Void, Never>?
+    @ObservationIgnored private var pasteTask: Task<Void, Never>?
+    @ObservationIgnored private var panel: PalettePanel?
+    @ObservationIgnored private var keyMonitor: Any?
+    @ObservationIgnored private var clickMonitor: Any?
 
     init(launcher: AppIndex, openApp: @escaping (LaunchableApp) -> Void) {
         self.launcher = launcher
@@ -95,11 +97,11 @@ final class PaletteController: ObservableObject {
     func show(_ mode: PaletteMode) {
         InteractionActivity.mark()
         resetLauncherInput()
-        launcher.search("")
         lastHoverLocation = NSEvent.mouseLocation
+        pendingCommit?.cancel()
         pasteTask?.cancel()
+        if !query.isEmpty { query = "" }
         closePreview()
-        ClipboardStore.shared.search("")
         if self.mode != mode { self.mode = mode }
         if #available(macOS 14.4, *) {
             TranslationWindowController.shared.dismiss()
@@ -112,27 +114,17 @@ final class PaletteController: ObservableObject {
             }
             if !field.stringValue.isEmpty { field.stringValue = "" }
         }
-        if !query.isEmpty { query = "" }
         if selectedIndex != 0 { selectedIndex = 0 }
         if mode == .clipboard, let first = ClipboardStore.shared.visibleRows.first {
             previewID = first.id
         }
-        fieldToken &+= 1
         position(panel)
         isPresented = true
-        if !NSApp.isActive { NSApp.activate() }
-        panel.orderFrontRegardless()
+        panel.presentSearch()
         installKeyMonitor()
         installClickMonitor()
-        // makeKey on the same turn as installing the hosting view throws on newer AppKit.
-        let previousKeyWindow = NSApp.keyWindow
-        DispatchQueue.main.async { [weak self, weak previousKeyWindow] in
-            guard self?.isPresented == true else { return }
-            if let key = NSApp.keyWindow, key !== previousKeyWindow && key !== panel { return }
-            panel.makeKey()
-            panel.focusSearch()
-            if self?.mode == .launcher { self?.launcher.refreshIfStale() }
-        }
+        scrollRequests.send(0)
+        if mode == .launcher { launcher.refreshIfStale() }
     }
 
     /// Esc, or the same hotkey again. Returns focus to the app the user was in.
@@ -147,16 +139,15 @@ final class PaletteController: ObservableObject {
     func hide() {
         resetLauncherInput()
         pendingCommit?.cancel()
-        closePreview()
-        if isPresented { isPresented = false }
-        if !query.isEmpty { query = "" }
+        isPresented = false
         if let panel, panel.isVisible { panel.orderOut(nil) }
+        closePreview()
+        if !query.isEmpty { query = "" }
         removeKeyMonitor()
         removeClickMonitor()
     }
 
-    /// Called when the user clicks another app. Order the panel out; resigning alone
-    /// leaves a nonactivating window on screen when `hidesOnDeactivate` does not run.
+    /// Explicitly order out the panel when the user activates another app.
     func handleResign() {
         guard isPresented else { return }
         hide()
@@ -167,8 +158,8 @@ final class PaletteController: ObservableObject {
         case launch
     }
 
-    private var launcherInput: [LauncherInput] = []
-    private var waitingForLauncher: Task<Void, Never>?
+    @ObservationIgnored private var launcherInput: [LauncherInput] = []
+    @ObservationIgnored private var waitingForLauncher: Task<Void, Never>?
 
     private func resetLauncherInput() {
         waitingForLauncher?.cancel()
@@ -228,8 +219,9 @@ final class PaletteController: ObservableObject {
         let count = currentCount()
         guard count > 0 else { return }
         clearSelection()
-        selectedIndex = min(max(0, selectedIndex + delta), count - 1)
-        if previewID != nil { previewID = ClipboardStore.shared.visibleRows[selectedIndex].id }
+        let next = min(max(0, selectedIndex + delta), count - 1)
+        if selectedIndex != next { selectedIndex = next }
+        if mode == .clipboard { previewID = ClipboardStore.shared.visibleRows[selectedIndex].id }
         scrollRequests.send(selectedIndex)
     }
 
@@ -260,7 +252,9 @@ final class PaletteController: ObservableObject {
     func clickClipboardRow(_ item: ClipboardItem, index: Int, modifiers: NSEvent.ModifierFlags) {
         pendingCommit?.cancel()
         pasteTask?.cancel()
-        guard ClipboardStore.shared.items.contains(where: { $0.id == item.id && $0.contentHash == item.contentHash }) else { return }
+        let rows = ClipboardStore.shared.visibleRows
+        guard rows.indices.contains(index), rows[index].id == item.id,
+              rows[index].item.contentHash == item.contentHash else { return }
         selectedIndex = index
         editingClip = false
         if modifiers.contains(.shift) {
@@ -446,16 +440,21 @@ final class PaletteController: ObservableObject {
     private func ensurePanel() -> PalettePanel {
         if let panel { return panel }
         let panel = PalettePanel()
+        panel.palette = self
         let chrome = PaletteChrome(frame: NSRect(x: 0, y: 0, width: 640, height: 480))
         chrome.autoresizingMask = [.width, .height]
         let host = ClearHostingView(
-            rootView: PaletteView()
+            rootView: PaletteView(palette: self, apps: launcher)
                 .environment(\.locale, Locale(identifier: "zh-Hans-SG"))
         )
+        host.sizingOptions = []
+        host.safeAreaRegions = []
         host.frame = chrome.bounds
         host.autoresizingMask = [.width, .height]
         chrome.addSubview(host)
         panel.contentView = chrome
+        // AppKit cannot make the panel key on the turn that installs NSHostingView.
+        DispatchQueue.main.async { [weak panel] in panel?.hostReady = true }
         self.panel = panel
         return panel
     }
@@ -522,6 +521,10 @@ final class PaletteController: ObservableObject {
                 return true
             }
             return false
+        }
+        // A focus change inside the launcher must not cost the first typed key or ⌘V.
+        if mode == .launcher, !(panel?.firstResponder is NSTextView) {
+            panel?.focusSearch()
         }
         if mode == .clipboard && flags == .command && Int(code) == kVK_ANSI_A && query.isEmpty {
             selectAllClips()
@@ -601,10 +604,52 @@ final class PalettePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
-    weak var searchField: NSTextField?
+    weak var palette: PaletteController?
+    weak var searchField: NSTextField? {
+        didSet {
+            initialFirstResponder = searchField
+            focusSearch()
+        }
+    }
+    fileprivate var hostReady = false
+    private var presentation = 0
+
+    func presentSearch() {
+        presentation &+= 1
+        if isVisible, isKeyWindow {
+            // A mode switch only changes content. Reordering the panel can
+            // interfere with the next handoff to another Zap window.
+            focusSearch()
+            return
+        }
+        let activating = !NSApp.isActive
+        orderFrontRegardless()
+        if activating { NSApp.activate() }
+        if isKeyWindow { return } // becomeKey already focused the field.
+        let previousKeyWindow = NSApp.keyWindow ?? (activating ? NSApp.mainWindow : nil)
+        if hostReady, !activating, previousKeyWindow == nil {
+            makeKey()
+            return
+        }
+        // Let an activation or another window's pending key transition finish.
+        // Never take focus back from a window the user opened in the meantime.
+        let request = presentation
+        DispatchQueue.main.async { [weak self, weak previousKeyWindow] in
+            guard let self, presentation == request, palette?.isPresented == true, isVisible else { return }
+            if let key = NSApp.keyWindow, key !== previousKeyWindow && key !== self { return }
+            if !isKeyWindow { makeKey() }
+            focusSearch()
+        }
+    }
+
+    override func becomeKey() {
+        super.becomeKey()
+        focusSearch()
+    }
 
     func focusSearch() {
-        guard let searchField, searchField.window === self else { return }
+        guard isKeyWindow, palette?.editingClip != true,
+              let searchField, searchField.window === self else { return }
         if let editor = searchField.currentEditor(), firstResponder === editor { return }
         makeFirstResponder(searchField)
     }
@@ -629,6 +674,7 @@ final class PalettePanel: NSPanel {
     init() {
         super.init(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+            // A global shortcut can arrive before macOS grants app activation.
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false

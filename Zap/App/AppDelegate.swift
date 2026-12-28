@@ -76,6 +76,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updaterController.checkForUpdates(sender)
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        // The panel can become key before app activation finishes.
+        (NSApp.keyWindow as? PalettePanel)?.focusSearch()
+    }
+
     func applicationDidResignActive(_ notification: Notification) {
         PaletteController.shared.handleResign()
         if #available(macOS 14.4, *) {

@@ -138,6 +138,14 @@ final class LauncherSearchTests: XCTestCase {
             board.clearContents()
             try command("c", code: 8)
             XCTAssertEqual(board.string(forType: .string), "youdao")
+            if mode == .launcher {
+                // Simulate AppKit dropping the field editor after the panel became key.
+                panel.makeFirstResponder(nil)
+                try command("a", code: 0)
+                let refocused = try XCTUnwrap(panel.searchField?.currentEditor() as? NSTextView)
+                XCTAssertTrue(panel.firstResponder === refocused)
+                XCTAssertEqual(refocused.selectedRange(), NSRange(location: 0, length: 6))
+            }
             palette.hide()
         }
     }

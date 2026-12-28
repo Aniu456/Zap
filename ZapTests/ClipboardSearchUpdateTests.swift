@@ -48,6 +48,8 @@ final class ClipboardSearchUpdateTests: XCTestCase {
         await store.searchTask?.value
         let initialIDs = store.visibleRows.map(\.id)
         store.search("other")
+        XCTAssertEqual(store.displayRows.map(\.id), initialIDs)
+        XCTAssertTrue(store.visibleRows.isEmpty, "Previous results must not accept actions during a new search")
         let pending = store.searchTask
         store.search("ticket")
         await pending?.value
