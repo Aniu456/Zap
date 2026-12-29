@@ -7,6 +7,8 @@ private func attr(_ el: AXUIElement, _ key: String) -> CFTypeRef? {
 }
 private let geometryKeys = [kAXPositionAttribute, kAXSizeAttribute] as CFArray
 private let statusKeys = [kAXPositionAttribute, kAXSizeAttribute, kAXRoleAttribute, kAXEnabledAttribute] as CFArray
+private let pressKeys = [kAXPositionAttribute, kAXSizeAttribute, kAXEnabledAttribute] as CFArray
+private let queryTimeout: Float = 0.09
 
 private func attributes(_ el: AXUIElement, _ keys: CFArray) -> [AnyObject]? {
     var values: CFArray?
@@ -31,12 +33,12 @@ private func frame(_ el: AXUIElement, values: [AnyObject]? = nil) -> CGRect? {
 }
 private func children(_ pid: pid_t, _ key: String) -> [AXUIElement] {
     let root = AXUIElementCreateApplication(pid)
-    AXUIElementSetMessagingTimeout(root, 0.09)
+    AXUIElementSetMessagingTimeout(root, queryTimeout)
     guard let bar = attr(root, key), CFGetTypeID(bar) == AXUIElementGetTypeID() else { return [] }
     let b = bar as! AXUIElement
-    AXUIElementSetMessagingTimeout(b, 0.09)
+    AXUIElementSetMessagingTimeout(b, queryTimeout)
     let list = attr(b, kAXChildrenAttribute) as? [AXUIElement] ?? []
-    for item in list { AXUIElementSetMessagingTimeout(item, 0.09) }
+    for item in list { AXUIElementSetMessagingTimeout(item, queryTimeout) }
     return list
 }
 /// Translate the AX title positions (available on one display) to each menu bar.
@@ -97,18 +99,28 @@ struct OverflowTarget: @unchecked Sendable {
     // Re-evaluate on each layout/identity scan and fall back within this frame.
     var preferNative = false
 
-    static func updates(_ targets: [Self], screen: OverflowScreen) -> [CGWindowID: OverflowSurface] {
-        guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return [:] }
-        let sources = targets.flatMap { [$0.native, $0.alternate].compactMap { $0 } }
-        let current = OverflowSlot.current(sources)
-        let pairs = targets.map { $0.sources(current, screen: screen) }
-        let images = capture(pairs)
-        var result = [CGWindowID: OverflowSurface]()
-        for (target, pair) in zip(targets, pairs) {
-            result[target.presentation.id] = pair.first.flatMap { images[$0.id] }
-                ?? pair.second.flatMap { images[$0.id] }
+    actor LiveFrames {
+        private var reader = OverflowSurfaceReader()
+
+        init(initial: [OverflowSurface]) {
+            for surface in initial { reader.previous[surface.sourceID] = surface }
         }
-        return result
+
+        func updates(_ targets: [OverflowTarget], screen: OverflowScreen) -> [CGWindowID: OverflowSurface] {
+            guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return [:] }
+            let sources = targets.flatMap { [$0.native, $0.alternate].compactMap { $0 } }
+            let current = OverflowSlot.current(sources)
+            let pairs = targets.map { $0.sources(current, screen: screen) }
+            let images = OverflowTarget.capture(pairs, reader: &reader)
+            // Key the cache by actual source, even when a mirror supplies the pixels.
+            reader.previous = images
+            var result = [CGWindowID: OverflowSurface]()
+            for (target, pair) in zip(targets, pairs) {
+                result[target.presentation.id] = pair.first.flatMap { images[$0.id] }
+                    ?? pair.second.flatMap { images[$0.id] }
+            }
+            return result
+        }
     }
 
     typealias Sources = (first: OverflowSlot?, second: OverflowSlot?)
@@ -125,8 +137,9 @@ struct OverflowTarget: @unchecked Sendable {
         return (native.shown || preferNative) ? (real, peer) : (peer, real)
     }
 
-    private static func capture(_ pairs: [Sources]) -> [CGWindowID: OverflowSurface] {
+    private static func capture(_ pairs: [Sources], reader: inout OverflowSurfaceReader) -> [CGWindowID: OverflowSurface] {
         var images = [CGWindowID: OverflowSurface]()
+        var individual = Set<CGWindowID>()
         for fallback in [false, true] {
             let slots = pairs.compactMap { pair -> OverflowSlot? in
                 if !fallback { return pair.first }
@@ -137,9 +150,10 @@ struct OverflowTarget: @unchecked Sendable {
             for group in Dictionary(grouping: slots, by: { $0.rect.minY }).values {
                 guard !Task.isCancelled else { return [:] }
                 if group.count == 1, let slot = group.first {
-                    images[slot.id] = OverflowSurface.read(slot)
+                    individual.insert(slot.id)
+                    images[slot.id] = reader.read(slot)
                 } else {
-                    images.merge(OverflowSurface.batch(group)) { old, _ in old }
+                    images.merge(reader.batch(group)) { old, _ in old }
                 }
             }
         }
@@ -149,7 +163,8 @@ struct OverflowTarget: @unchecked Sendable {
             if let a = pair.first, images[a.id] != nil { continue }
             if let b = pair.second, images[b.id] != nil { continue }
             for slot in [pair.first, pair.second].compactMap({ $0 }) {
-                if let image = OverflowSurface.read(slot) {
+                guard individual.insert(slot.id).inserted else { continue }
+                if let image = reader.read(slot) {
                     images[slot.id] = image
                     break
                 }
@@ -163,7 +178,8 @@ struct OverflowTarget: @unchecked Sendable {
             if target.native.shown { return (target.native, target.alternate) }
             return (target.alternate, target.native)
         }
-        let frames = capture(pairs)
+        var reader = OverflowSurfaceReader()
+        let frames = capture(pairs, reader: &reader)
         return zip(targets, pairs).compactMap { item, pair in
             var target = item
             if let slot = pair.first, let image = frames[slot.id] { return (target, image) }
@@ -171,7 +187,8 @@ struct OverflowTarget: @unchecked Sendable {
                 target.preferNative = slot.id == target.native.id
                 return (target, image)
             }
-            if item.presentation.id != item.native.id, let image = OverflowSurface.read(item.presentation) {
+            if item.presentation.id != item.native.id, item.presentation.id != item.alternate?.id,
+                let image = reader.read(item.presentation) {
                 return (target, image)
             }
             return nil
@@ -190,6 +207,26 @@ struct OverflowTarget: @unchecked Sendable {
         return rect
     }
 
+    func canPosition(in row: OverflowRow, using index: OverflowWindowIndex) async -> Bool {
+        guard !Task.isCancelled, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess() else { return false }
+        var current = index
+        guard current.rows(on: [row.screen], rescan: false).first == row, !Task.isCancelled else { return false }
+        return verifiedFrame() != nil
+    }
+
+    // A single cancellable worker follows the AX object through the reflow.
+    // Screen changes tear down the session and are checked again before dispatch.
+    func waitForAlignment(_ plan: OverflowAnchor, originalAX: CGRect, on screen: OverflowScreen) async -> Self? {
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(800))
+        while !Task.isCancelled, ContinuousClock.now < deadline {
+            if let placed = aligned(plan, originalAX: originalAX, on: screen) {
+                return ContinuousClock.now < deadline ? placed : nil
+            }
+            do { try await Task.sleep(for: .milliseconds(8)) } catch { return nil }
+        }
+        return nil
+    }
+
     /// AX exposes the final layout before the WindowServer animation finishes.
     /// Require the same AX object and window ID on the original display. The
     /// item may no longer be in row.hidden while the spacer is installed.
@@ -205,18 +242,21 @@ struct OverflowTarget: @unchecked Sendable {
         return Self(pid: pid, ax: ax, native: placed, presentation: placed, alternate: nil)
     }
 
-    func press() {
+    /// False means no action was sent. A slow NSMenu may outlive the IPC
+    /// timeout, so completion is observed independently and never retried.
+    @discardableResult
+    func press() -> Bool {
         var owner: pid_t = 0
-        guard let ax, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(),
-            AXUIElementGetPid(ax, &owner) == .success, owner == pid,
-            let current = frame(ax), native.matches(current), attr(ax, kAXEnabledAttribute) as? Bool != false
-        else {
-            return
-        }
-        AXUIElementSetMessagingTimeout(ax, 0.7)
-        // A tracking NSMenu can time out even after it opens. Never retry a press.
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, let ax, AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(),
+            AXUIElementGetPid(ax, &owner) == .success, owner == pid else { return false }
+        let values = attributes(ax, pressKeys)
+        guard let current = frame(ax, values: values), native.matches(current),
+            (values?[2] as? Bool ?? attr(ax, kAXEnabledAttribute) as? Bool) != false,
+            !Task.isCancelled else { return false }
+        // Keep the cached object's short timeout, including while another
+        // gesture is querying it. The action's return value is never awaited.
         AXUIElementPerformAction(ax, kAXPressAction as CFString)
+        return true
     }
 
     /// Only called for a second completed gesture on a still-visible root.

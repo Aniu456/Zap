@@ -78,11 +78,15 @@ struct OverflowTracking {
     }
 
     init(pid: pid_t, row: CGRect, before: [Window], anchor: CGRect? = nil, parent: pid_t? = nil) {
+        self.init(pid: pid, row: row, previous: Set(before.map(\.id)), anchor: anchor, parent: parent)
+    }
+
+    init(pid: pid_t, row: CGRect, previous: Set<CGWindowID>, anchor: CGRect?, parent: pid_t?) {
         self.pid = pid
         self.row = row
         self.anchor = anchor
         owners = Set([pid, parent].compactMap { $0 })
-        previous = Set(before.map(\.id))
+        self.previous = previous
     }
 
     mutating func isOpen(_ windows: [Window]) -> Bool {
@@ -144,16 +148,48 @@ struct OverflowTracking {
         return nil
     }
 
-    static func windows(of owners: Set<pid_t>, root: CGWindowID? = nil) -> [Window] {
-        // After identifying the original popup, only that window can keep
-        // this selection alive. An off-screen window still has a description.
-        let options: CGWindowListOption = root == nil ? .optionOnScreenOnly : .optionIncludingWindow
-        guard let list = CGWindowListCopyWindowInfo(options, root ?? kCGNullWindowID) else { return [] }
+    struct Baseline: Sendable {
+        let parent: pid_t?
+        let visible: Set<CGWindowID>
+    }
+
+    // Snapshot IDs only. Existing windows cannot become the new popup, even
+    // if a different process reuses a window number during the gesture.
+    static func baseline(for pid: pid_t) async -> Baseline? {
+        guard !Task.isCancelled, let ids = ZapCopyVisibleWindowIDs(), CFArrayGetCount(ids) > 0 else { return nil }
+        var visible = Set<CGWindowID>(minimumCapacity: CFArrayGetCount(ids))
+        for i in 0..<CFArrayGetCount(ids) { visible.insert(ZapWindowIDAtIndex(ids, i)) }
+        return Baseline(parent: enclosingApplication(of: pid), visible: visible)
+    }
+
+    // Keep WindowServer work off the main actor. Before identifying the popup,
+    // fetch metadata only for newly visible IDs, in original z-order.
+    func sample() async -> [Window] {
+        guard !Task.isCancelled else { return [] }
+        if let root { return Self.windows(of: owners, root: root) }
+        guard let ids = ZapCopyVisibleWindowIDs() else { return [] }
+        var newIDs = [UnsafeRawPointer?]()
+        for i in 0..<CFArrayGetCount(ids) {
+            let id = ZapWindowIDAtIndex(ids, i)
+            if !previous.contains(id) { newIDs.append(UnsafeRawPointer(bitPattern: UInt(id))) }
+        }
+        guard !newIDs.isEmpty, !Task.isCancelled else { return [] }
+        let query = newIDs.withUnsafeMutableBufferPointer { CFArrayCreate(nil, $0.baseAddress, $0.count, nil) }
+        guard let query, let list = CGWindowListCreateDescriptionFromArray(query) else { return [] }
+        return Self.parse(list, owners: owners)
+    }
+
+    static func windows(of owners: Set<pid_t>, root: CGWindowID) -> [Window] {
+        guard let list = CGWindowListCopyWindowInfo(.optionIncludingWindow, root) else { return [] }
+        return parse(list, owners: owners).filter { $0.id == root }
+    }
+
+    private static func parse(_ list: CFArray, owners: Set<pid_t>) -> [Window] {
         return (list as NSArray).compactMap { value in
             guard let w = value as? NSDictionary,
                 let pid = w[kCGWindowOwnerPID] as? pid_t, owners.contains(pid),
                 let id = w[kCGWindowNumber] as? CGWindowID,
-                root == nil || (id == root && w[kCGWindowIsOnscreen] as? Bool == true),
+                w[kCGWindowIsOnscreen] as? Bool == true,
                 let level = w[kCGWindowLayer] as? Int,
                 let info = w[kCGWindowBounds] as? NSDictionary,
                 let rect = CGRect(dictionaryRepresentation: info)

@@ -34,7 +34,7 @@ final class InlineOverflowSession {
     private var lastOwner: pid_t?
     private var lastScan = Date.distantPast
     private var lastRows = [OverflowRow]()
-    private var retryMissingItems = false
+    private var retryMissingItems = Set<CGDirectDisplayID>()
     private var windowIndex = OverflowWindowIndex()
     private var press: Task<Void, Never>?
     private var awaitingRelease: Int?
@@ -89,7 +89,7 @@ final class InlineOverflowSession {
         for state in states.values { state.button.orderOut(nil) }
         states.removeAll()
         lastRows.removeAll()
-        retryMissingItems = false
+        retryMissingItems.removeAll()
         windowIndex = OverflowWindowIndex()
         lastScan = .distantPast
         schedule(0.3)
@@ -127,7 +127,7 @@ final class InlineOverflowSession {
         let own = status?.statusFrame.flatMap { screens.first?.cocoa($0) }
         let revision = generation
         let active = expanded
-        let retry = retryMissingItems && active != nil
+        let retry = retryMissingItems
         let prior = states.mapValues(\.model)
         let oldRows = lastRows
         let priorIndex = windowIndex
@@ -139,24 +139,28 @@ final class InlineOverflowSession {
             let bars = allowed ? index.rows(on: screens, rescan: scan) : []
             let updatedIndex = index
             let changed = oldRows != bars
-            let discover = changed || scan || retry
+            let discover = changed || scan
+            var missing = Set<CGDirectDisplayID>()
             var models = [Model]()
             var titles: [CGRect]?
             for row in bars where !row.hidden.isEmpty {
                 let id = row.screen.id
                 let previous = prior[id]
-                let refresh = discover
-                // A missing match or an empty window should not cause continuous
-                // AX scans. Retry on the next layout change or periodic scan.
+                let refresh = discover || retry.contains(id)
+                // Only the affected screen gets a single follow-up. A permanently
+                // unsupported item must not drive a continuous AX scan.
                 if !refresh && previous == nil { continue }
+                let mayRetry = discover && !retry.contains(id)
                 if refresh || active == id {
                     if titles == nil { titles = OverflowTitles.read(owner) }
                 }
-                guard
-                    let menu = titles.flatMap({ OverflowTitles($0, on: row.screen, screens: screens) })
-                        ?? (scan ? nil : previous?.titles),
-                    let arrow = row.arrow(menuEnd: menu.end)
-                else { continue }
+                guard let menu = titles.flatMap({ OverflowTitles($0, on: row.screen, screens: screens) })
+                    ?? (scan ? nil : previous?.titles)
+                else {
+                    if mayRetry { missing.insert(id) }
+                    continue
+                }
+                guard let arrow = row.arrow(menuEnd: menu.end) else { continue }
                 // Retain the surfaces already read to decide whether to show
                 // the arrow. Opening the row must not wait for another AX scan.
                 let images: [(OverflowTarget, OverflowSurface)]
@@ -164,6 +168,12 @@ final class InlineOverflowSession {
                     images = previous.images
                 } else {
                     images = OverflowTarget.liveImages(overflowTargets(row, bars, ownFrame: own))
+                    // A new window can precede its AX item or its first pixels.
+                    // Record even an entirely empty row before dropping the model.
+                    // One follow-up per layout change, never a continuous AX scan.
+                    if mayRetry && images.count < row.hidden.count && (changed || images.isEmpty) {
+                        missing.insert(id)
+                    }
                 }
                 let width = images.reduce(CGFloat.zero) { $0 + $1.0.presentation.rect.width }
                 guard !images.isEmpty, let icons = row.expanded(width: width, arrow: arrow),
@@ -175,7 +185,10 @@ final class InlineOverflowSession {
                 } else {
                     let sample = CGRect(x: reveal.minX, y: reveal.minY + 1, width: reveal.width, height: 2)
                     guard let pixels = CGWindowListCreateImage(sample, .optionOnScreenOnly, 0, .bestResolution)
-                    else { continue }
+                    else {
+                        if mayRetry { missing.insert(id) }
+                        continue
+                    }
                     backdrop = pixels
                 }
                 let tone =
@@ -187,6 +200,7 @@ final class InlineOverflowSession {
                         reveal: reveal, backdrop: backdrop))
             }
             let result = models
+            let followUp = missing
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.busy = false
@@ -199,17 +213,13 @@ final class InlineOverflowSession {
                     return
                 }
                 if scan { self.lastScan = Date() }
-                if discover {
-                    // A newly created status window can precede its AX item or
-                    // first pixels. Allow one follow-up while the row is open.
-                    self.retryMissingItems = changed && result.contains { $0.images.count < $0.row.hidden.count }
-                }
+                self.retryMissingItems = followUp
                 self.windowIndex = allowed ? updatedIndex : OverflowWindowIndex()
                 self.lastRows = bars
-                if changed || scan || active != nil || !allowed || self.states.values.contains(where: { !$0.button.isVisible }) {
+                if discover || !retry.isEmpty || active != nil || !allowed || self.states.values.contains(where: { !$0.button.isVisible }) {
                     self.update(result)
                 }
-                self.schedule(self.expanded != nil ? 0.24 : 0.8)
+                self.schedule(!followUp.isEmpty ? 0.18 : (self.expanded != nil ? 0.24 : 0.8))
             }
         }
     }
@@ -466,6 +476,7 @@ final class InlineOverflowSession {
     // Layout scans and AX calls can pause during a menu's nested event loop.
     // Sample the original window IDs separately, without changing hit targets.
     private func startLiveFrames(_ panel: OverflowStrip, screen: OverflowScreen) {
+        let source = OverflowTarget.LiveFrames(initial: panel.view.entries.map(\.surface))
         liveFrames = Task { [weak panel] in
             while !Task.isCancelled {
                 guard !Task.isCancelled, let panel, panel.isVisible else { return }
@@ -473,9 +484,7 @@ final class InlineOverflowSession {
                 // read in flight even when WindowServer misses the deadline.
                 let nextFrame = ContinuousClock.now.advanced(by: .milliseconds(48))
                 let targets = panel.view.entries.map(\.target)
-                let frames = await Task.detached(priority: .userInitiated) {
-                    OverflowTarget.updates(targets, screen: screen)
-                }.value
+                let frames = await source.updates(targets, screen: screen)
                 guard !Task.isCancelled, panel.isVisible else { return }
                 var x = panel.view.leading
                 for i in panel.view.entries.indices {
@@ -485,9 +494,8 @@ final class InlineOverflowSession {
                     guard let surface = frames[entry.target.presentation.id], targets.indices.contains(i),
                         targets[i].sameItem(as: entry.target)
                     else { continue }
-                    if !entry.surface.hasSamePixels(as: surface) {
-                        panel.view.setNeedsDisplay(CGRect(x: x, y: 0, width: width, height: panel.view.bounds.height))
-                    }
+                    guard !entry.surface.hasSamePixels(as: surface) else { continue }
+                    panel.view.setNeedsDisplay(CGRect(x: x, y: 0, width: width, height: panel.view.bounds.height))
                     panel.view.entries[i] = OverflowContents.Entry(
                         target: entry.target, surface: surface, limitation: entry.limitation)
                 }
@@ -571,13 +579,7 @@ final class InlineOverflowSession {
             protection.anchor.rect.minX >= target.native.rect.maxX
         else { return false }
         async let picture = image(for: protection)
-        let valid = await Task.detached(priority: .userInitiated) {
-            guard AXIsProcessTrusted(), CGPreflightScreenCaptureAccess(),
-                let current = overflowRows(on: [row.screen]).first, current == row,
-                target.verifiedFrame() != nil
-            else { return false }
-            return true
-        }.value
+        let valid = await target.canPosition(in: row, using: windowIndex)
         guard valid, let image = await picture, !Task.isCancelled,
             expanded == row.screen.id, OverflowScreen.current().contains(row.screen),
             let button = status?.statusButton
@@ -643,11 +645,7 @@ final class InlineOverflowSession {
                 return
             }
             guard let plan = next.plan, let original = target.initialAX else { return }
-            let baseline = Task.detached(priority: .userInitiated) {
-                let parent = OverflowTracking.enclosingApplication(of: target.pid)
-                let owners = Set([target.pid, parent].compactMap { $0 })
-                return (parent, OverflowTracking.windows(of: owners))
-            }
+            async let baseline = OverflowTracking.baseline(for: target.pid)
             await entering?.value
             guard await self.position(next, plan: plan), await self.released(on: screens) else { return }
             // A long hold releases the temporary width until mouse-up. The
@@ -655,20 +653,13 @@ final class InlineOverflowSession {
             if self.armed == nil {
                 guard await self.position(next, plan: plan) else { return }
             }
-            let deadline = ProcessInfo.processInfo.systemUptime + 0.8
-            while ProcessInfo.processInfo.systemUptime < deadline {
-                guard !Task.isCancelled, OverflowScreen.current() == screens else { return }
-                let placed = await Task.detached(priority: .userInitiated) {
-                    target.aligned(plan, originalAX: original, on: next.row.screen)
-                }.value
-                guard !Task.isCancelled else { return }
-                if let placed {
-                    await self.track(placed, on: next.row.bounds, baseline: await baseline.value)
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(8))
-            }
             // No fallback click at a guessed location, even on timeout.
+            guard let placed = await target.waitForAlignment(plan, originalAX: original, on: next.row.screen),
+                let before = await baseline,
+                !Task.isCancelled, self.generation == token, self.armed?.row == next.row,
+                self.armed?.shift == plan.shift, OverflowScreen.current() == screens
+            else { return }
+            await self.track(placed, on: next.row.bounds, baseline: before)
         }
     }
 
@@ -699,26 +690,25 @@ final class InlineOverflowSession {
 
     private func track(
         _ match: OverflowTarget, on row: CGRect,
-        baseline: (pid_t?, [OverflowTracking.Window])
+        baseline: OverflowTracking.Baseline
     ) async {
-        let (parent, before) = baseline
-        let owners = Set([match.pid, parent].compactMap { $0 })
         guard !Task.isCancelled else { return }
-        trackedParent = parent
+        trackedParent = baseline.parent
         var tracking = OverflowTracking(
-            pid: match.pid, row: row, before: before,
-            anchor: match.native.rect, parent: parent)
+            pid: match.pid, row: row, previous: baseline.visible,
+            anchor: match.native.rect, parent: baseline.parent)
         selection.sent()
-        action = Task.detached(priority: .userInitiated) { match.press() }
+        let token = generation
+        action = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !match.press(), !Task.isCancelled else { return }
+            await self?.cancelUnsentPress(token)
+        }
         let start = ProcessInfo.processInfo.systemUptime
         var missing = 0
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(trackingMenu ? 56 : 12))
             guard !Task.isCancelled else { return }
-            let rootID = tracking.root
-            let windows: [OverflowTracking.Window] = await Task.detached(priority: .userInitiated) {
-                OverflowTracking.windows(of: owners, root: rootID)
-            }.value
+            let windows = await tracking.sample()
             guard !Task.isCancelled else { return }
             if tracking.isOpen(windows) {
                 missing = 0
@@ -746,5 +736,10 @@ final class InlineOverflowSession {
                 disarm()
             }
         }
+    }
+
+    private func cancelUnsentPress(_ token: Int) {
+        guard generation == token, selection.phase == .issued else { return }
+        finishPress(keepRow: true)
     }
 }

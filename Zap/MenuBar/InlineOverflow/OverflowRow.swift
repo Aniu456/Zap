@@ -101,9 +101,9 @@ struct OverflowRow: Equatable, Sendable {
     }
 }
 
-/// Used for background layout discovery and restoration. Every poll checks the current
-/// window IDs, including hidden and newly created items. Request descriptions
-/// only for menu windows and unknown IDs. Actions always use a fresh full read.
+/// Every poll checks current IDs, including hidden and newly created items.
+/// Only unrelated IDs are cached. Clicks re-read all menu window descriptions
+/// and require the entire local row to match before changing the width.
 struct OverflowWindowIndex: Sendable {
     private var unrelated = Set<CGWindowID>()
 
@@ -133,11 +133,6 @@ struct OverflowWindowIndex: Sendable {
         guard let list = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) else { return [] }
         return parseRows(list as NSArray, screens: screens, unrelated: &unrelated)
     }
-}
-
-func overflowRows(on screens: [OverflowScreen]) -> [OverflowRow] {
-    var index = OverflowWindowIndex()
-    return index.rows(on: screens, rescan: true)
 }
 
 private func parseRows(_ list: NSArray, screens: [OverflowScreen], unrelated: inout Set<CGWindowID>) -> [OverflowRow] {
@@ -187,16 +182,36 @@ struct OverflowSurface {
     let opacity: CGFloat
     let template: Bool
     let height: CGFloat
-    // Exactly one tightly packed slot. A cropped CGImage provider may still
-    // refer to the whole row, so its bytes cannot be used for dirty checks.
-    private(set) var pixels = Data()
-    private static let rgb = CGColorSpaceCreateDeviceRGB()
+    // The image provider and the comparison share a single immutable slot.
+    fileprivate let pixels: NSData
+    let sourceID: CGWindowID
+
+    init(image: CGImage, white: Bool, opacity: CGFloat, template: Bool, height: CGFloat,
+         pixels: NSData = NSData(), sourceID: CGWindowID = kCGNullWindowID) {
+        self.image = image
+        self.white = white
+        self.opacity = opacity
+        self.template = template
+        self.height = height
+        self.pixels = pixels
+        self.sourceID = sourceID
+    }
 
     func hasSamePixels(as other: Self) -> Bool {
-        image.width == other.image.width && image.height == other.image.height &&
-            !pixels.isEmpty && pixels == other.pixels
+        height == other.height && (image === other.image ||
+            (image.width == other.image.width && image.height == other.image.height &&
+                pixels.length > 0 && pixels == other.pixels))
     }
-    static func read(_ slot: OverflowSlot) -> OverflowSurface? {
+}
+
+/// One reader per capture loop. Scratch storage is never handed to the UI.
+/// Compare the normalized RGBA bytes before doing any per-pixel classification.
+struct OverflowSurfaceReader {
+    var previous = [CGWindowID: OverflowSurface]()
+    private var scratch = Data()
+    private static let rgb = CGColorSpaceCreateDeviceRGB()
+
+    mutating func read(_ slot: OverflowSlot) -> OverflowSurface? {
         var value = UnsafeRawPointer(bitPattern: UInt(slot.id))
         guard let ids = CFArrayCreate(nil, &value, 1, nil),
             let image = CGImage(
@@ -208,7 +223,7 @@ struct OverflowSurface {
 
     /// Read one row of disjoint real status windows in a single WindowServer
     /// request. Never sample the desktop, the notch or an adjacent app window.
-    static func batch(_ slots: [OverflowSlot]) -> [CGWindowID: Self] {
+    mutating func batch(_ slots: [OverflowSlot]) -> [CGWindowID: OverflowSurface] {
         guard slots.count > 1, let first = slots.first else { return [:] }
         let sorted = slots.sorted { $0.rect.minX < $1.rect.minX }
         guard sorted.allSatisfy({ $0.rect.minY == first.rect.minY && $0.rect.height == first.rect.height }),
@@ -225,7 +240,7 @@ struct OverflowSurface {
         else { return [:] }
         let scale = CGFloat(row.width) / bounds.width
         guard abs(bounds.height * scale - CGFloat(row.height)) < 0.5 else { return [:] }
-        var images = [CGWindowID: Self]()
+        var images = [CGWindowID: OverflowSurface]()
         for slot in sorted {
             let pixels = slot.rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
                 .applying(CGAffineTransform(scaleX: scale, y: scale))
@@ -235,27 +250,34 @@ struct OverflowSurface {
         return images
     }
 
-    private static func inspect(_ image: CGImage, slot: OverflowSlot) -> Self? {
+    private mutating func inspect(_ image: CGImage, slot: OverflowSlot) -> OverflowSurface? {
         let w = image.width
         let h = image.height
         guard w > 1, h > 1, w <= 8192, h <= 320 else { return nil }
-        var pixels = Data(count: w * h * 4)
-        let drawn = pixels.withUnsafeMutableBytes { ptr -> Bool in
+        let length = w * h * 4
+        if scratch.count < length { scratch = Data(count: length) }
+        let drawn = scratch.withUnsafeMutableBytes { ptr -> Bool in
             guard let c = CGContext(
                 data: ptr.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 4 * w,
-                space: rgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+                space: Self.rgb, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
             else { return false }
             c.setBlendMode(.copy)
             c.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
         guard drawn else { return nil }
+        if let old = previous[slot.id], old.image.width == w, old.image.height == h,
+            old.height == slot.rect.height, old.pixels.length == length,
+            scratch.withUnsafeBytes({ memcmp(old.pixels.bytes, $0.baseAddress!, length) == 0 })
+        {
+            return old
+        }
         var count = 0
         var color = 0
         var light = 0
         var high = 0
-        pixels.withUnsafeBytes { (data: UnsafeRawBufferPointer) in
-            for i in stride(from: 0, to: data.count, by: 4) where data[i + 3] > 33 {
+        scratch.withUnsafeBytes { (data: UnsafeRawBufferPointer) in
+            for i in stride(from: 0, to: length, by: 4) where data[i + 3] > 33 {
                 let r = Int(data[i])
                 let g = Int(data[i + 1])
                 let b = Int(data[i + 2])
@@ -267,17 +289,27 @@ struct OverflowSurface {
             }
         }
         guard count > 6, count < w * h * 95 / 100 else { return nil }
+        // Crops may retain the whole captured row, even when only one slot
+        // changed. Copy that slot once and let the temporary row go.
+        let pixels = scratch.withUnsafeBytes { NSData(bytes: $0.baseAddress, length: length) }
+        guard let provider = CGDataProvider(data: pixels as CFData),
+            let packed = CGImage(
+                width: w, height: h, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: w * 4,
+                space: Self.rgb, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { return nil }
         return OverflowSurface(
-            image: image, white: light * 2 > count, opacity: CGFloat(high) / 255,
+            image: packed, white: light * 2 > count, opacity: CGFloat(high) / 255,
             template: color <= count / 30 && min(light, count - light) < count / 12 + 1,
-            height: slot.rect.height, pixels: pixels)
+            height: slot.rect.height, pixels: pixels, sourceID: slot.id)
     }
 }
 
 func overflowInk(for row: OverflowRow) -> (Bool, CGFloat) {
     let slots = Array(row.items.filter { $0.shown && $0.rect.width <= 150 }.suffix(5))
-    let batch = OverflowSurface.batch(slots)
-    let samples = slots.compactMap { batch[$0.id] ?? OverflowSurface.read($0) }.filter(\.template)
+    var reader = OverflowSurfaceReader()
+    let batch = reader.batch(slots)
+    let samples = slots.compactMap { batch[$0.id] ?? reader.read($0) }.filter(\.template)
     guard !samples.isEmpty else { return (true, 1) }
     return (samples.filter(\.white).count * 2 >= samples.count, samples.map(\.opacity).sorted()[samples.count / 2])
 }

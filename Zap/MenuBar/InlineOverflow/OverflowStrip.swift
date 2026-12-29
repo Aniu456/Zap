@@ -61,7 +61,19 @@ import AppKit
         let limitation: OverflowLimitation?
     }
     var entries = [Entry]()
-    var selected: Int? { didSet { needsDisplay = true } }
+    var selected: Int? {
+        didSet {
+            guard oldValue != selected else { return }
+            invalidateSelection(oldValue)
+            invalidateSelection(selected)
+        }
+    }
+
+    private func invalidateSelection(_ index: Int?) {
+        guard let index, entries.indices.contains(index) else { return }
+        let x = entries.prefix(index).reduce(leading) { $0 + $1.target.presentation.rect.width }
+        setNeedsDisplay(CGRect(x: x, y: 0, width: entries[index].target.presentation.rect.width, height: bounds.height))
+    }
     var expanded = false
     var color: (Bool, CGFloat) = (true, 1)
     var action: ((Int) -> Void)?
@@ -206,7 +218,7 @@ import AppKit
             c.setBlendMode(.copy)
             c.draw(stationaryImage, in: bounds)
             if let shieldFrame {
-                for tile in shieldFrame.tiles.values {
+                for tile in shieldFrame.tiles.values where needsToDraw(tile.rect) {
                     c.saveGState()
                     c.clip(to: tile.rect)
                     c.draw(shieldFrame.background, in: bounds)

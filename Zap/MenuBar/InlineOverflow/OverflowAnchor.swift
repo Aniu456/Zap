@@ -113,12 +113,21 @@ final class OverflowAlignment {
         return constraints.count == 1 ? constraints.first : nil
     }
 
+    /// The active menu bar can switch displays while a capture is in flight.
+    /// Require both AppKit's display identity and the original Quartz bounds.
+    private func ownsAnchor(_ window: NSWindow) -> Bool {
+        let screen = protection.row.screen
+        guard let id = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+        else { return false }
+        return id.uint32Value == screen.id && screen.cocoa(window.frame) == protection.anchor.rect
+    }
+
     func begin(plan: OverflowAnchor, button: NSStatusBarButton, image: CGImage) -> Bool {
         let screen = protection.row.screen
         let rect = screen.cocoa(protection.rect)
         guard !finished, restoreWidth == nil, cleanup == nil,
             let window = button.window, let content = window.contentView,
-            screen.cocoa(window.frame) == protection.anchor.rect,
+            ownsAnchor(window),
             let constraint = Self.widthConstraint(for: button)
         else { return false }
         cover.view.stationaryImage = image
@@ -127,7 +136,7 @@ final class OverflowAlignment {
         cover.displayIfNeeded()
         CATransaction.flush()
         guard cover.isVisible, cover.frame == rect, coverIsOnScreen(),
-            window === button.window, screen.cocoa(window.frame) == protection.anchor.rect,
+            window === button.window, ownsAnchor(window),
             Self.widthConstraint(for: button) === constraint, !Task.isCancelled
         else {
             removeCover()
@@ -144,14 +153,17 @@ final class OverflowAlignment {
         refreshShield = Task.detached(priority: .utility) { [protection, weak view = cover.view] in
             guard var shield = OverflowShield(protection) else { return }
             while !Task.isCancelled {
-                if let frame = shield.changedFrame() {
+                // Include capture and presentation in the budget, just like
+                // the live strip. Never queue additional frames on a slow read.
+                let nextFrame = ContinuousClock.now.advanced(by: .milliseconds(48))
+                if let update = shield.changedFrame() {
                     await MainActor.run { [weak view] in
                         guard !Task.isCancelled, let view, view.stationaryImage != nil else { return }
-                        view.shieldFrame = frame
-                        view.needsDisplay = true
+                        view.shieldFrame = update.frame
+                        for rect in update.dirty { view.setNeedsDisplay(rect) }
                     }
                 }
-                try? await Task.sleep(for: .milliseconds(60))
+                try? await Task.sleep(until: nextFrame, clock: .continuous)
             }
         }
         return true

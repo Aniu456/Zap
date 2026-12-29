@@ -12,7 +12,7 @@ struct OverflowShield {
     private let bar: CGRect
     private let scale: CGFloat
     private let originals: [OverflowSlot]
-    private var previous = [CGWindowID: (white: Bool, opacity: CGFloat, pixels: Data)]()
+    private var reader = OverflowSurfaceReader()
     private var frame: Frame
 
     init?(_ protection: OverflowProtection) {
@@ -24,15 +24,17 @@ struct OverflowShield {
         guard !slots.isEmpty, !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return nil }
         // The WindowServer list is front to back. Look below the last status
         // window on this display so that no glyphs are baked into the backdrop.
-        let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]
-        let bottom = windows?.last { info in
-            guard info[kCGWindowLayer as String] as? Int == Int(CGWindowLevelForKey(.statusWindow)),
-                let data = info[kCGWindowBounds as String] as? [String: Any],
-                let bounds = CGRect(dictionaryRepresentation: data as CFDictionary)
-            else { return false }
-            return bounds.intersects(row.bounds)
+        guard let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) else { return nil }
+        let layer = Int(CGWindowLevelForKey(.statusWindow))
+        var bottom: CGWindowID?
+        for case let info as NSDictionary in (windows as NSArray).reversed() {
+            guard info[kCGWindowLayer] as? Int == layer, let data = info[kCGWindowBounds] as? NSDictionary,
+                let bounds = CGRect(dictionaryRepresentation: data), bounds.intersects(row.bounds)
+            else { continue }
+            bottom = info[kCGWindowNumber] as? CGWindowID
+            break
         }
-        guard !Task.isCancelled, let id = bottom?[kCGWindowNumber as String] as? CGWindowID,
+        guard !Task.isCancelled, let id = bottom,
             let background = CGWindowListCreateImage(rect, .optionOnScreenBelowWindow, id, .bestResolution),
             abs(CGFloat(background.width) - rect.width * row.screen.scale) <= 1,
             abs(CGFloat(background.height) - rect.height * row.screen.scale) <= 1
@@ -50,38 +52,37 @@ struct OverflowShield {
         OverflowSlot.current(originals).filter { bar.contains($0.value.rect) }
     }
 
-    mutating func changedFrame() -> Frame? {
+    mutating func changedFrame() -> (frame: Frame, dirty: [CGRect])? {
         guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return nil }
         let before = positions()
         guard !before.isEmpty else { return nil }
         let slots = Array(before.values)
-        var surfaces = OverflowSurface.batch(slots)
+        var surfaces = reader.batch(slots)
         for slot in slots where surfaces[slot.id] == nil {
             guard !Task.isCancelled else { return nil }
-            surfaces[slot.id] = OverflowSurface.read(slot)
+            surfaces[slot.id] = reader.read(slot)
         }
         // Reject a crop taken across an animation step or a change of owner.
         let after = positions()
-        var changed = false
+        var dirty = [CGRect]()
         for old in originals {
             guard let surface = surfaces[old.id], let current = before[old.id], current == after[old.id],
                 CGFloat(surface.image.width) == old.rect.width * scale,
                 CGFloat(surface.image.height) == old.rect.height * scale
             else { continue }
-            let pixels = surface.pixels
-            let prior = previous[old.id]
             // Keep static icons pixel-identical to the initial capture. Do not
             // repaint with an inactive or differently tinted transient frame.
-            if let prior {
-                guard prior.pixels != pixels, prior.white == surface.white,
+            if let prior = reader.previous[old.id] {
+                guard !prior.hasSamePixels(as: surface), prior.white == surface.white,
                     abs(prior.opacity - surface.opacity) < 0.1
                 else { continue }
-                frame.tiles[old.id] = (old.rect.offsetBy(dx: -region.minX, dy: -region.minY), surface.image)
-                changed = true
+                let rect = old.rect.offsetBy(dx: -region.minX, dy: -region.minY)
+                frame.tiles[old.id] = (rect, surface.image)
+                dirty.append(rect)
             }
-            previous[old.id] = (surface.white, surface.opacity, pixels)
+            reader.previous[old.id] = surface
         }
-        return changed ? frame : nil
+        return dirty.isEmpty ? nil : (frame, dirty)
     }
 
 }
