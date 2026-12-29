@@ -379,6 +379,24 @@ final class ClipboardPersistenceTests: XCTestCase {
 
 final class AppShortcutTests: XCTestCase {
     @MainActor
+    func testHostedShortcutReplacementsCheckConflictsAndRestoreTheOldBinding() {
+        guard ZapMain.isTestHost else { return XCTFail("Missing test host isolation") }
+        let manager = HotkeyManager.shared
+        defer {
+            manager.replaceTranslation(nil, previous: nil)
+            _ = manager.replaceOverflow(nil, previous: nil)
+        }
+        XCTAssertTrue(manager.replaceOverflow(.overflowDefault, previous: nil))
+        XCTAssertTrue(manager.replaceTranslation(.captureFallback, previous: nil))
+        XCTAssertFalse(manager.replaceTranslation(.overflowDefault, previous: .captureFallback))
+        // The rejected replacement must leave the previous translation key reserved.
+        XCTAssertFalse(manager.replaceOverflow(.captureFallback, previous: .overflowDefault))
+        XCTAssertTrue(manager.replaceTranslation(nil, previous: .captureFallback))
+        XCTAssertTrue(manager.replaceOverflow(.captureFallback, previous: .overflowDefault))
+        XCTAssertFalse(manager.replaceTranslation(HotkeyChord(keyCode: 0, modifiers: 0), previous: nil))
+    }
+
+    @MainActor
     func testMultipleBindingsRejectConflictsAndSurviveReload() throws {
         let suite = "ZapTests.shortcuts." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

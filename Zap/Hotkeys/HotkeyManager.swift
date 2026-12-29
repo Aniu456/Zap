@@ -15,7 +15,6 @@ struct CaptureHotkeyPressState {
 }
 
 /// Carbon hot keys swallow the chord, so Option-Space does not also type into the front app.
-///
 final class HotkeyManager {
     static let shared = HotkeyManager()
 
@@ -25,9 +24,18 @@ final class HotkeyManager {
     private static let translationID: UInt32 = 4
     private static let overflowID: UInt32 = 5
 
+    private enum Registration: Equatable {
+        case global(EventHotKeyRef)
+        case local(keyCode: UInt16, modifiers: UInt32)
+
+        func cancel() {
+            if case let .global(ref) = self { UnregisterEventHotKey(ref) }
+        }
+    }
+
     private let signature: OSType = 0x5A617031 // 'Zap1'
     private var handler: EventHandlerRef?
-    private var hotKeys: [UInt32: EventHotKeyRef] = [:]
+    private var hotKeys: [UInt32: Registration] = [:]
     private var applications: [UInt32: LaunchableApp] = [:]
     private var nextApplicationID: UInt32 = 6
     private var started = false
@@ -35,18 +43,13 @@ final class HotkeyManager {
 
     private init() {}
 
-    // Hosted tests use the same preferences as an installed copy of Zap.
-    private var isTestHost: Bool {
-        ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
-            NSClassFromString("XCTestCase") != nil
-    }
-
     func start() {
         guard !started else { return }
         started = true
         installHandler()
+        // Window interaction tests send Carbon events directly to this target.
+        guard !ZapMain.isTestHost else { return }
         registerAll()
-        guard !isTestHost else { return }
         MainActor.assumeIsolated {
             SettingsStore.shared.resumeSpotlightTransfer()
         }
@@ -54,7 +57,7 @@ final class HotkeyManager {
 
     func stop() {
         unregisterAll()
-        guard !isTestHost else { return }
+        guard !ZapMain.isTestHost else { return }
         MainActor.assumeIsolated {
             SettingsStore.shared.returnSpotlightOnQuit()
         }
@@ -70,6 +73,7 @@ final class HotkeyManager {
     }
 
     func registerAll() {
+        guard !ZapMain.isTestHost else { return }
         let chords = currentChords()
         let result = install(launcher: chords.launcher, clipboard: chords.clipboard, capture: chords.capture)
         MainActor.assumeIsolated {
@@ -228,6 +232,14 @@ final class HotkeyManager {
     @discardableResult
     private func register(_ chord: HotkeyChord, id: UInt32) -> Bool {
         guard chord.carbonModifiers != 0 else { return false }
+        // Settings can replace a shortcut without going through registerAll().
+        // Keep conflict detection local to the test host, including rollback.
+        if ZapMain.isTestHost {
+            let key = Registration.local(keyCode: chord.keyCode, modifiers: chord.carbonModifiers)
+            guard !hotKeys.values.contains(key) else { return false }
+            hotKeys[id] = key
+            return true
+        }
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: signature, id: id)
         let status = RegisterEventHotKey(
@@ -239,7 +251,7 @@ final class HotkeyManager {
             &ref
         )
         guard status == noErr, let ref else { return false }
-        hotKeys[id] = ref
+        hotKeys[id] = .global(ref)
         return true
     }
 
@@ -262,15 +274,13 @@ final class HotkeyManager {
 
     private func unregister(_ id: UInt32) {
         if id == CaptureFeature.hotkeyID { capturePress.release() }
-        if let ref = hotKeys.removeValue(forKey: id) { UnregisterEventHotKey(ref) }
+        hotKeys.removeValue(forKey: id)?.cancel()
         applications[id] = nil
     }
 
     private func unregisterAll() {
         capturePress.release()
-        for ref in hotKeys.values {
-            UnregisterEventHotKey(ref)
-        }
+        for registration in hotKeys.values { registration.cancel() }
         hotKeys.removeAll()
         applications.removeAll()
     }

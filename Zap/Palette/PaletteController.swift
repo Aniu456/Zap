@@ -78,7 +78,8 @@ final class PaletteController {
     @ObservationIgnored private var pendingCommit: Task<Void, Never>?
     @ObservationIgnored private var pasteTask: Task<Void, Never>?
     @ObservationIgnored private var panel: PalettePanel?
-    @ObservationIgnored private var keyMonitor: Any?
+    @ObservationIgnored private var panelReady = false
+    @ObservationIgnored private var localMonitor: Any?
     @ObservationIgnored private var clickMonitor: Any?
 
     init(launcher: AppIndex, openApp: @escaping (LaunchableApp) -> Void) {
@@ -87,10 +88,15 @@ final class PaletteController {
     }
 
     func toggle(_ mode: PaletteMode) {
-        if isPresented && self.mode == mode {
-            dismiss()
-        } else {
+        guard isPresented, self.mode == mode else {
             show(mode)
+            return
+        }
+        if let panel, panel.isVisible, !panel.isKeyWindow {
+            // Another Zap window took the keyboard. Keep the current query and selection.
+            panel.presentSearch()
+        } else {
+            dismiss()
         }
     }
 
@@ -120,8 +126,8 @@ final class PaletteController {
         }
         position(panel)
         isPresented = true
-        panel.presentSearch()
-        installKeyMonitor()
+        if panelReady { panel.presentSearch() }
+        installLocalMonitor()
         installClickMonitor()
         scrollRequests.send(0)
         if mode == .launcher { launcher.refreshIfStale() }
@@ -143,7 +149,7 @@ final class PaletteController {
         if let panel, panel.isVisible { panel.orderOut(nil) }
         closePreview()
         if !query.isEmpty { query = "" }
-        removeKeyMonitor()
+        removeLocalMonitor()
         removeClickMonitor()
     }
 
@@ -453,9 +459,14 @@ final class PaletteController {
         host.autoresizingMask = [.width, .height]
         chrome.addSubview(host)
         panel.contentView = chrome
-        // AppKit cannot make the panel key on the turn that installs NSHostingView.
-        DispatchQueue.main.async { [weak panel] in panel?.hostReady = true }
         self.panel = panel
+        // AppKit cannot make the panel key on the turn that installs NSHostingView.
+        // Defer the first presentation as a whole, so ordering and keying stay together.
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            panelReady = true
+            if isPresented { self.panel?.presentSearch() }
+        }
         return panel
     }
 
@@ -471,9 +482,19 @@ final class PaletteController {
         if panel.frame.origin != origin { panel.setFrameOrigin(origin) }
     }
 
-    private func installKeyMonitor() {
-        guard keyMonitor == nil else { return }
-        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+    private func installLocalMonitor() {
+        guard localMonitor == nil else { return }
+        var mask: NSEvent.EventTypeMask = .keyDown
+        if !panelReady { mask.formUnion([.leftMouseDown, .rightMouseDown, .otherMouseDown]) }
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: mask) { [weak self] event in
+            if event.type != .keyDown {
+                // A click during the first layout supersedes the pending shortcut.
+                // AppKit restoring an old key window during activation does not.
+                MainActor.assumeIsolated {
+                    if let self, !self.panelReady { self.hide() }
+                }
+                return event
+            }
             let code = event.keyCode
             let modifiers = event.modifierFlags.rawValue
             let consumed = MainActor.assumeIsolated {
@@ -486,14 +507,14 @@ final class PaletteController {
 
     private func installClickMonitor() {
         guard clickMonitor == nil else { return }
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in
+        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    PaletteController.shared.hideIfPointerOutsidePanel()
+                    self?.hideIfPointerOutsidePanel()
                 }
             } else {
                 Task { @MainActor in
-                    PaletteController.shared.hideIfPointerOutsidePanel()
+                    self?.hideIfPointerOutsidePanel()
                 }
             }
         }
@@ -501,7 +522,7 @@ final class PaletteController {
 
     private func hideIfPointerOutsidePanel() {
         guard isPresented, let panel else { return }
-        if !panel.frame.contains(NSEvent.mouseLocation) {
+        if !panel.isVisible || !panel.frame.contains(NSEvent.mouseLocation) {
             hide()
         }
     }
@@ -553,10 +574,10 @@ final class PaletteController {
         }
     }
 
-    private func removeKeyMonitor() {
-        if let keyMonitor {
-            NSEvent.removeMonitor(keyMonitor)
-            self.keyMonitor = nil
+    private func removeLocalMonitor() {
+        if let localMonitor {
+            NSEvent.removeMonitor(localMonitor)
+            self.localMonitor = nil
         }
     }
 
@@ -611,35 +632,18 @@ final class PalettePanel: NSPanel {
             focusSearch()
         }
     }
-    fileprivate var hostReady = false
-    private var presentation = 0
 
-    func presentSearch() {
-        presentation &+= 1
+    fileprivate func presentSearch() {
         if isVisible, isKeyWindow {
-            // A mode switch only changes content. Reordering the panel can
-            // interfere with the next handoff to another Zap window.
             focusSearch()
             return
         }
+        // A nonactivating panel can take keyboard focus while activation is pending.
+        // Finish the handoff inside this action; a later user action must always win.
         let activating = !NSApp.isActive
         orderFrontRegardless()
         if activating { NSApp.activate() }
-        if isKeyWindow { return } // becomeKey already focused the field.
-        let previousKeyWindow = NSApp.keyWindow ?? (activating ? NSApp.mainWindow : nil)
-        if hostReady, !activating, previousKeyWindow == nil {
-            makeKey()
-            return
-        }
-        // Let an activation or another window's pending key transition finish.
-        // Never take focus back from a window the user opened in the meantime.
-        let request = presentation
-        DispatchQueue.main.async { [weak self, weak previousKeyWindow] in
-            guard let self, presentation == request, palette?.isPresented == true, isVisible else { return }
-            if let key = NSApp.keyWindow, key !== previousKeyWindow && key !== self { return }
-            if !isKeyWindow { makeKey() }
-            focusSearch()
-        }
+        if !isKeyWindow { makeKey() }
     }
 
     override func becomeKey() {

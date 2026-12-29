@@ -4,18 +4,25 @@ import AppKit
 /// `NSApplication.delegate` is weak, so this entry point retains the delegate.
 @main
 enum ZapMain {
+    static let isTestHost = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil ||
+        NSClassFromString("XCTestCase") != nil
+
     static func main() {
         if SpotlightRecovery.runIfRequested() { return }
-        // AppDelegate is main-actor isolated. Creating it here keeps the
-        // nonisolated entry point from calling that initializer directly.
-        // `app.run()` retains the local for the life of the process; the
-        // application only keeps a weak reference.
+        let instance: AppInstanceLock?
+        do {
+            instance = isTestHost ? nil : try AppInstanceLock.acquire()
+            guard isTestHost || instance != nil else { return }
+        } catch {
+            NSLog("Zap could not acquire the application lock: %@", error.localizedDescription)
+            return
+        }
         MainActor.assumeIsolated {
             let app = NSApplication.shared
             app.setActivationPolicy(.accessory)
             let delegate = AppDelegate()
             app.delegate = delegate
-            app.run()
+            withExtendedLifetime((instance, delegate)) { app.run() }
         }
     }
 }
@@ -55,6 +62,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Hosted tests may run alongside a real installation. They must not
+        // register global shortcuts, add a status item or write clipboard history.
+        if ZapMain.isTestHost {
+            HotkeyManager.shared.start()
+            return
+        }
         updaterController.start()
         statusItem = StatusItemController(updater: updaterController)
         FrontmostTracker.shared.start()
@@ -91,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !ZapMain.isTestHost else { return .terminateNow }
         ClipboardMonitor.shared.stop()
         let store = ClipboardStore.shared
         let files = PendingFileOperations.shared
@@ -104,6 +118,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        guard !ZapMain.isTestHost else { return }
         MenuBarOverflowController.shared.stop()
         HotkeyManager.shared.stop()
         ClipboardStore.shared.flush()

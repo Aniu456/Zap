@@ -29,6 +29,79 @@ final class WindowInteractionTests: XCTestCase {
         XCTAssertEqual(SendEventToEventTarget(press, GetApplicationEventTarget()), noErr)
     }
 
+    private func nextMainTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    private func makePinWindow() -> PinWindow {
+        let pin = PinWindow(contentRect: NSRect(x: 0, y: 0, width: 100, height: 60),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        pin.isReleasedWhenClosed = false
+        pin.hidesOnDeactivate = false
+        return pin
+    }
+
+    func testFirstPaletteOpenDistinguishesWindowRestorationFromAClick() async throws {
+        let pin = makePinWindow()
+        let opening = PaletteController(launcher: .shared) { _ in }
+        let cancelled = PaletteController(launcher: .shared) { _ in }
+        defer { opening.hide(); cancelled.hide(); pin.close() }
+        pin.orderFrontRegardless()
+
+        opening.show(.clipboard)
+        pin.makeKey() // A key-window change alone does not cancel the shortcut.
+        await nextMainTurn()
+        let panel = try XCTUnwrap(NSApp.keyWindow as? PalettePanel)
+        XCTAssertTrue(panel.palette === opening)
+        opening.hide()
+
+        pin.makeKey()
+        cancelled.show(.clipboard)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(with: .leftMouseDown, location: NSPoint(x: 10, y: 10),
+            modifierFlags: [], timestamp: 0, windowNumber: pin.windowNumber, context: nil,
+            eventNumber: 1, clickCount: 1, pressure: 1))
+        NSApp.sendEvent(click)
+        await nextMainTurn()
+        XCTAssertFalse(cancelled.isPresented)
+        XCTAssertTrue(pin.isKeyWindow)
+    }
+
+    func testPaletteHotkeyTakesKeyboardImmediatelyAndRespectsLaterWindowChanges() async throws {
+        let palette = PaletteController.shared
+        let pin = makePinWindow()
+        defer { palette.hide(); pin.close() }
+        palette.hide()
+        palette.prepareForFirstOpen()
+        await nextMainTurn()
+
+        for id in [HotkeyManager.launcherID, HotkeyManager.clipboardID] {
+            pin.orderFrontRegardless()
+            pin.makeKey()
+            XCTAssertTrue(pin.isKeyWindow)
+            try pressHotkey(id)
+            // No waiting or manually focusing the field before the first keystroke.
+            let panel = try XCTUnwrap(NSApp.keyWindow as? PalettePanel)
+            XCTAssertTrue(panel.isKeyWindow)
+            let editor = try XCTUnwrap(panel.searchField?.currentEditor())
+            XCTAssertTrue(panel.firstResponder === editor)
+            let key = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: panel.windowNumber, context: nil, characters: "x",
+                charactersIgnoringModifiers: "x", isARepeat: false, keyCode: UInt16(kVK_ANSI_X)))
+            NSApp.sendEvent(key)
+            XCTAssertEqual(palette.query, "x")
+
+            pin.makeKey()
+            await nextMainTurn()
+            XCTAssertTrue(pin.isKeyWindow)
+            try pressHotkey(id)
+            XCTAssertTrue(NSApp.keyWindow === panel)
+            XCTAssertEqual(palette.query, "x")
+            palette.hide()
+        }
+    }
+
     func testUpdateNoticeStaysOpenWhileBothGlobalPaletteActionsAndOtherWindowKeysWork() async throws {
         let driver = UpdateUserDriver(hostBundle: .main, delegate: nil)
         let palette = PaletteController.shared
