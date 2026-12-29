@@ -6,18 +6,12 @@ import Combine
 /// A transient width change is scoped to one verified foreign press.
 @MainActor
 final class InlineOverflowSession {
-    private struct Model: @unchecked Sendable {
-        let row: OverflowRow
-        let titles: OverflowTitles
-        let arrow: CGRect
-        let tone: (Bool, CGFloat)
-        let images: [(OverflowTarget, OverflowSurface)]
-        let reveal: CGRect
-        let backdrop: CGImage
-    }
+    private typealias Model = OverflowLayout
     private struct State {
-        var model: Model
+        let model: Model
         let button: OverflowStrip
+        var preview: OverflowPreview?
+        var needsFill: Bool
     }
     private let worker = DispatchQueue(label: "Zap.InlineOverflow", qos: .userInitiated)
     private weak var status: StatusItemController?
@@ -47,6 +41,8 @@ final class InlineOverflowSession {
     private var alignment: OverflowAlignment?
     private var action: Task<Void, Never>?
     private var liveFrames: Task<Void, Never>?
+    private var firstFrame: Task<Void, Never>?
+    private var appearance: Task<Void, Never>?
     private var hoverWork: Task<Void, Never>?
     private var hoverExpiry: Task<Void, Never>?
     private var hovered: Int?
@@ -161,43 +157,15 @@ final class InlineOverflowSession {
                     continue
                 }
                 guard let arrow = row.arrow(menuEnd: menu.end) else { continue }
-                // Retain the surfaces already read to decide whether to show
-                // the arrow. Opening the row must not wait for another AX scan.
-                let images: [(OverflowTarget, OverflowSurface)]
-                if !refresh, let previous {
-                    images = previous.images
-                } else {
-                    images = OverflowTarget.liveImages(overflowTargets(row, bars, ownFrame: own))
-                    // A new window can precede its AX item or its first pixels.
-                    // Record even an entirely empty row before dropping the model.
-                    // One follow-up per layout change, never a continuous AX scan.
-                    if mayRetry && images.count < row.hidden.count && (changed || images.isEmpty) {
-                        missing.insert(id)
-                    }
+                // Discovery is metadata-only, including periodic rescans, retries
+                // and other displays while one strip is open.
+                let targets = refresh ? overflowTargets(row, bars, ownFrame: own) : previous?.targets ?? []
+                if mayRetry && targets.count < row.hidden.count && (changed || targets.isEmpty) {
+                    missing.insert(id)
                 }
-                let width = images.reduce(CGFloat.zero) { $0 + $1.0.presentation.rect.width }
-                guard !images.isEmpty, let icons = row.expanded(width: width, arrow: arrow),
-                    let reveal = menu.reveal(icons)
-                else { continue }
-                let backdrop: CGImage
-                if let previous, previous.reveal == reveal, !scan || active == id {
-                    backdrop = previous.backdrop
-                } else {
-                    let sample = CGRect(x: reveal.minX, y: reveal.minY + 1, width: reveal.width, height: 2)
-                    guard let pixels = CGWindowListCreateImage(sample, .optionOnScreenOnly, 0, .bestResolution)
-                    else {
-                        if mayRetry { missing.insert(id) }
-                        continue
-                    }
-                    backdrop = pixels
-                }
-                let tone =
-                    changed || (scan && active == id)
-                    ? overflowInk(for: row) : previous?.tone ?? overflowInk(for: row)
-                models.append(
-                    Model(
-                        row: row, titles: menu, arrow: arrow, tone: tone, images: images,
-                        reveal: reveal, backdrop: backdrop))
+                let model = Model(row: row, titles: menu, arrow: arrow, targets: targets)
+                guard model.reveal(for: targets) != nil else { continue }
+                models.append(model)
             }
             let result = models
             let followUp = missing
@@ -233,7 +201,8 @@ final class InlineOverflowSession {
             let s = model.row.screen
             let id = s.id
             let rect = s.cocoa(model.arrow)
-            let existing = states[id]?.button
+            let old = states[id]
+            let existing = old?.button
             let button = existing ?? OverflowStrip(rect: rect)
             if existing == nil {
                 button.view.action = { [weak self] _ in self?.toggle(id) }
@@ -241,12 +210,26 @@ final class InlineOverflowSession {
                 button.view.setAccessibilityRole(.button)
                 button.view.setAccessibilityLabel(L10n.inlineOverflowExpand)
             }
-            if !button.isVisible || button.frame != rect || button.view.color != model.tone {
-                button.view.color = model.tone
+            let compatible = old.map { model.matches($0.model) } ?? false
+            var last = old?.preview
+            if !compatible, expanded == id, let strip {
+                last?.images = strip.view.entries.map { ($0.target, $0.surface) }
+            }
+            let preview = old?.model.row.screen == s ? last?.rebound(to: model) : nil
+            // Fill new slots before presenting them. A previously blank item
+            // on an unchanged row gets a delayed retry without blocking a hit.
+            let needsFill = (!compatible || old?.needsFill == true) && preview?.images.count != model.targets.count
+            let dark = status?.statusButton?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let tone = preview?.tone ?? (dark, CGFloat(1))
+            if !button.isVisible || button.frame != rect || button.view.color != tone {
+                button.view.color = tone
                 button.present(rect)
             }
-            states[id] = State(model: model, button: button)
-            if expanded == id { showRow(model) }
+            states[id] = State(model: model, button: button, preview: preview, needsFill: needsFill)
+            if expanded == id {
+                if !compatible || (old?.preview != nil && preview == nil) { stopRendering() }
+                presentRow(id)
+            }
         }
     }
 
@@ -271,7 +254,7 @@ final class InlineOverflowSession {
             return e
         }
         if lastOwner == NSWorkspace.shared.menuBarOwningApplication?.processIdentifier {
-            showRow(state.model)
+            presentRow(id)
         }
         schedule(0.01)
     }
@@ -313,10 +296,45 @@ final class InlineOverflowSession {
         }
     }
 
-    private func showRow(_ model: Model) {
-        let images = model.images
+    private func presentRow(_ id: CGDirectDisplayID) {
+        guard expanded == id, let state = states[id] else { return }
+        if let preview = state.preview, !state.needsFill {
+            showRow(state.model, preview: preview, cached: true)
+            return
+        }
+        guard firstFrame == nil else { return }
+        let layout = state.model
+        let tone = state.button.view.color
+        let seed = state.preview
+        firstFrame = Task(priority: .userInitiated) { [weak self] in
+            var result = await OverflowPreview.capture(layout, reusing: seed, tone: tone)
+            if result == nil, !Task.isCancelled {
+                // A newly created source may not have drawn its first frame.
+                try? await Task.sleep(for: .milliseconds(100))
+                result = await OverflowPreview.capture(layout, reusing: seed, tone: tone)
+            }
+            guard !Task.isCancelled, let self, self.expanded == id else { return }
+            self.firstFrame = nil
+            guard let current = self.states[id]?.model, current.matches(layout),
+                let preview = result?.rebound(to: current),
+                self.lastOwner == NSWorkspace.shared.menuBarOwningApplication?.processIdentifier,
+                OverflowScreen.current().contains(current.row.screen),
+                CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()
+            else {
+                self.closeRow()
+                self.schedule(0.04)
+                return
+            }
+            self.states[id]?.preview = preview
+            self.states[id]?.needsFill = false
+            self.showRow(current, preview: preview, cached: false)
+        }
+    }
+
+    private func showRow(_ model: Model, preview: OverflowPreview, cached: Bool) {
+        let images = preview.images
         let screen = model.row.screen
-        let qr = model.reveal
+        let qr = preview.reveal
         let rect = screen.cocoa(qr)
         let opening = strip == nil
         let panel = strip ?? OverflowStrip(rect: rect)
@@ -341,11 +359,11 @@ final class InlineOverflowSession {
                     && old.limitation == new.limitation
             }
         panel.view.entries = entries
-        guard opening || layoutChanged || !panel.isVisible || panel.view.color != model.tone
-            || panel.view.backdrop !== model.backdrop else { return }
-        panel.view.backdrop = model.backdrop
+        guard opening || layoutChanged || !panel.isVisible || panel.view.color != preview.tone
+            || panel.view.backdrop !== preview.backdrop else { return }
+        panel.view.backdrop = preview.backdrop
         panel.view.leading = qr.width - images.reduce(CGFloat.zero) { $0 + $1.0.presentation.rect.width }
-        panel.view.color = model.tone
+        panel.view.color = preview.tone
         panel.view.updateHelp()
         panel.view.hover = { [weak self] index in self?.hover(index) }
         panel.view.prepare = { [weak self] index in self?.beginPress(index) }
@@ -362,12 +380,94 @@ final class InlineOverflowSession {
             return
         }
         if liveFrames == nil { startLiveFrames(panel, screen: screen) }
+        if opening {
+            refreshAppearance(model.row, reveal: qr, panel: panel, cached: cached)
+            if images.count < model.targets.count { retryPartialFrame(model, panel: panel) }
+        }
         // Every item in the same contiguous run has the same displacement.
         // Warm one narrow local sample while the pointer travels to the row.
         if let index = panel.view.entries.firstIndex(where: { $0.target.pid != getpid() && $0.limitation == nil })
         {
             prepare(index)
         }
+    }
+
+    // The live loop follows displayed entries only. Give a source that was
+    // blank on first paint one more chance, without moving a held hit target.
+    private func retryPartialFrame(_ layout: Model, panel: OverflowStrip) {
+        guard panel.windowNumber > 0 else { return }
+        let id = layout.row.screen.id
+        let below = CGWindowID(panel.windowNumber)
+        let token = generation
+        firstFrame = Task { [weak self, weak panel] in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled, let self, let panel, self.strip === panel, self.expanded == id,
+                self.generation == token, self.hovered == nil, self.alignment == nil,
+                let cached = self.states[id]?.preview,
+                let result = await OverflowPreview.capture(layout, reusing: cached, tone: panel.view.color, below: below),
+                !Task.isCancelled, self.generation == token, self.hovered == nil, self.alignment == nil,
+                let current = self.states[id]?.model, current.matches(layout),
+                var next = result.rebound(to: current), next.images.count > panel.view.entries.count
+            else { return }
+            next.tone = panel.view.color
+            self.states[id]?.preview = next
+            self.showRow(current, preview: next, cached: false)
+        }
+    }
+
+    // Neither the menu bar tint nor an updated wallpaper should delay the
+    // first paint. Read below the strip so a warm open never captures itself.
+    private func refreshAppearance(_ row: OverflowRow, reveal: CGRect, panel: OverflowStrip, cached: Bool) {
+        guard panel.windowNumber > 0 else { return }
+        let below = CGWindowID(panel.windowNumber)
+        appearance = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled, CGPreflightScreenCaptureAccess() else { return }
+            let tone = overflowInk(for: row)
+            let sample = cached ? await OverflowPreview.background(reveal, below: below) : nil
+            guard !Task.isCancelled else { return }
+            await self?.applyAppearance(tone, sample: sample, display: row.screen.id, below: below, reveal: reveal)
+        }
+    }
+
+    private func applyAppearance(_ tone: (Bool, CGFloat), sample: CGImage?, display: CGDirectDisplayID,
+                                 below: CGWindowID, reveal: CGRect) {
+        guard !Task.isCancelled, expanded == display, let strip, strip.windowNumber == Int(below),
+            let button = states[display]?.button else { return }
+        states[display]?.preview?.tone = tone
+        if let sample, states[display]?.preview?.reveal == reveal {
+            states[display]?.preview?.backdrop = sample
+            strip.view.backdrop = sample
+        }
+        if button.view.color != tone {
+            button.view.color = tone
+            button.view.needsDisplay = true
+        }
+        if strip.view.color != tone || sample != nil {
+            strip.view.color = tone
+            strip.view.needsDisplay = true
+        }
+    }
+
+    private func cancelHover() {
+        hoverWork?.cancel()
+        hoverWork = nil
+        hoverExpiry?.cancel()
+        hoverExpiry = nil
+        hovered = nil
+    }
+
+    private func stopRendering() {
+        cancelHover()
+        firstFrame?.cancel()
+        firstFrame = nil
+        appearance?.cancel()
+        appearance = nil
+        liveFrames?.cancel()
+        liveFrames = nil
+        alignment?.stopRefreshing()
+        cancelPreparation()
+        strip?.orderOut(nil)
+        strip = nil
     }
 
     private func finishPress(keepRow: Bool) {
@@ -381,11 +481,7 @@ final class InlineOverflowSession {
         }
         trackedParent = nil
         endHold()
-        hoverWork?.cancel()
-        hoverWork = nil
-        hoverExpiry?.cancel()
-        hoverExpiry = nil
-        hovered = nil
+        cancelHover()
         selection = OverflowSelection()
         dismissal?.cancel()
         dismissal = nil
@@ -406,20 +502,22 @@ final class InlineOverflowSession {
             }
             return
         }
-        liveFrames?.cancel()
-        liveFrames = nil
         if let globalMonitor { NSEvent.removeMonitor(globalMonitor) }
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
         globalMonitor = nil
         localMonitor = nil
         if let id = expanded {
+            // Keep the last live glyphs only. Selection and hover are drawn
+            // separately, so they cannot leak into the next opening.
+            if let strip, !strip.view.entries.isEmpty {
+                states[id]?.preview?.images = strip.view.entries.map { ($0.target, $0.surface) }
+            }
             states[id]?.button.view.expanded = false
             states[id]?.button.view.setAccessibilityLabel(L10n.inlineOverflowExpand)
             states[id]?.button.view.needsDisplay = true
         }
         expanded = nil
-        strip?.orderOut(nil)
-        strip = nil
+        stopRendering()
     }
 
     private func closeRow() { finishPress(keepRow: false) }
@@ -470,7 +568,7 @@ final class InlineOverflowSession {
         {
             return await preparation.task.value
         }
-        return await Task.detached(priority: .userInitiated) { request.capture() }.value
+        return await request.captureForPress()
     }
 
     // Layout scans and AX calls can pause during a menu's nested event loop.
@@ -482,7 +580,7 @@ final class InlineOverflowSession {
                 guard !Task.isCancelled, let panel, panel.isVisible else { return }
                 // Charge the capture to the frame interval. Keep at most one
                 // read in flight even when WindowServer misses the deadline.
-                let nextFrame = ContinuousClock.now.advanced(by: .milliseconds(48))
+                let interval = OverflowFrameInterval()
                 let targets = panel.view.entries.map(\.target)
                 let frames = await source.updates(targets, screen: screen)
                 guard !Task.isCancelled, panel.isVisible else { return }
@@ -499,7 +597,7 @@ final class InlineOverflowSession {
                     panel.view.entries[i] = OverflowContents.Entry(
                         target: entry.target, surface: surface, limitation: entry.limitation)
                 }
-                try? await Task.sleep(until: nextFrame, clock: .continuous)
+                await interval.wait()
             }
         }
     }

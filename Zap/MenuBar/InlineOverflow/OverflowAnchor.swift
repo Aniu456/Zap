@@ -79,6 +79,9 @@ struct OverflowProtection: Equatable, Sendable {
         else { return nil }
         return image
     }
+
+    // Inherit cancellation from the gesture even on a cold capture.
+    func captureForPress() async -> CGImage? { capture() }
 }
 
 /// A transient widening of Zap's own status window affects the active screen
@@ -155,7 +158,7 @@ final class OverflowAlignment {
             while !Task.isCancelled {
                 // Include capture and presentation in the budget, just like
                 // the live strip. Never queue additional frames on a slow read.
-                let nextFrame = ContinuousClock.now.advanced(by: .milliseconds(48))
+                let interval = OverflowFrameInterval()
                 if let update = shield.changedFrame() {
                     await MainActor.run { [weak view] in
                         guard !Task.isCancelled, let view, view.stationaryImage != nil else { return }
@@ -163,7 +166,7 @@ final class OverflowAlignment {
                         for rect in update.dirty { view.setNeedsDisplay(rect) }
                     }
                 }
-                try? await Task.sleep(until: nextFrame, clock: .continuous)
+                await interval.wait()
             }
         }
         return true
@@ -233,9 +236,15 @@ final class OverflowAlignment {
         removeCover()
     }
 
-    private func removeCover() {
+    // A closing strip still needs the stationary cover until restoration,
+    // but no new pixel reads are necessary during that interval.
+    func stopRefreshing() {
         refreshShield?.cancel()
         refreshShield = nil
+    }
+
+    private func removeCover() {
+        stopRefreshing()
         expiry?.cancel()
         expiry = nil
         cleanup?.cancel()

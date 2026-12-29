@@ -176,18 +176,18 @@ private func parseRows(_ list: NSArray, screens: [OverflowScreen], unrelated: in
 
 // Capture individual status windows, including transparency. No display image,
 // Dock icon, synthetic glyph or saved icon is used as a status item.
-struct OverflowSurface {
+struct OverflowSurface: Sendable {
     let image: CGImage
     let white: Bool
     let opacity: CGFloat
     let template: Bool
     let height: CGFloat
     // The image provider and the comparison share a single immutable slot.
-    fileprivate let pixels: NSData
+    fileprivate let pixels: Data
     let sourceID: CGWindowID
 
     init(image: CGImage, white: Bool, opacity: CGFloat, template: Bool, height: CGFloat,
-         pixels: NSData = NSData(), sourceID: CGWindowID = kCGNullWindowID) {
+         pixels: Data = Data(), sourceID: CGWindowID = kCGNullWindowID) {
         self.image = image
         self.white = white
         self.opacity = opacity
@@ -200,7 +200,7 @@ struct OverflowSurface {
     func hasSamePixels(as other: Self) -> Bool {
         height == other.height && (image === other.image ||
             (image.width == other.image.width && image.height == other.image.height &&
-                pixels.length > 0 && pixels == other.pixels))
+                !pixels.isEmpty && pixels == other.pixels))
     }
 }
 
@@ -212,6 +212,7 @@ struct OverflowSurfaceReader {
     private static let rgb = CGColorSpaceCreateDeviceRGB()
 
     mutating func read(_ slot: OverflowSlot) -> OverflowSurface? {
+        guard !Task.isCancelled else { return nil }
         var value = UnsafeRawPointer(bitPattern: UInt(slot.id))
         guard let ids = CFArrayCreate(nil, &value, 1, nil),
             let image = CGImage(
@@ -224,7 +225,7 @@ struct OverflowSurfaceReader {
     /// Read one row of disjoint real status windows in a single WindowServer
     /// request. Never sample the desktop, the notch or an adjacent app window.
     mutating func batch(_ slots: [OverflowSlot]) -> [CGWindowID: OverflowSurface] {
-        guard slots.count > 1, let first = slots.first else { return [:] }
+        guard !Task.isCancelled, slots.count > 1, let first = slots.first else { return [:] }
         let sorted = slots.sorted { $0.rect.minX < $1.rect.minX }
         guard sorted.allSatisfy({ $0.rect.minY == first.rect.minY && $0.rect.height == first.rect.height }),
             zip(sorted, sorted.dropFirst()).allSatisfy({ $0.rect.maxX <= $1.rect.minX })
@@ -242,6 +243,7 @@ struct OverflowSurfaceReader {
         guard abs(bounds.height * scale - CGFloat(row.height)) < 0.5 else { return [:] }
         var images = [CGWindowID: OverflowSurface]()
         for slot in sorted {
+            guard !Task.isCancelled else { return [:] }
             let pixels = slot.rect.offsetBy(dx: -bounds.minX, dy: -bounds.minY)
                 .applying(CGAffineTransform(scaleX: scale, y: scale))
             guard let image = row.cropping(to: pixels) else { continue }
@@ -267,8 +269,8 @@ struct OverflowSurfaceReader {
         }
         guard drawn else { return nil }
         if let old = previous[slot.id], old.image.width == w, old.image.height == h,
-            old.height == slot.rect.height, old.pixels.length == length,
-            scratch.withUnsafeBytes({ memcmp(old.pixels.bytes, $0.baseAddress!, length) == 0 })
+            old.height == slot.rect.height, old.pixels.count == length,
+            old.pixels == scratch.prefix(length)
         {
             return old
         }
@@ -301,7 +303,7 @@ struct OverflowSurfaceReader {
         return OverflowSurface(
             image: packed, white: light * 2 > count, opacity: CGFloat(high) / 255,
             template: color <= count / 30 && min(light, count - light) < count / 12 + 1,
-            height: slot.rect.height, pixels: pixels, sourceID: slot.id)
+            height: slot.rect.height, pixels: Data(referencing: pixels), sourceID: slot.id)
     }
 }
 

@@ -173,14 +173,22 @@ struct OverflowTarget: @unchecked Sendable {
         return images
     }
 
-    static func liveImages(_ targets: [Self]) -> [(Self, OverflowSurface)] {
-        let pairs = targets.map { target -> Sources in
-            if target.native.shown { return (target.native, target.alternate) }
-            return (target.alternate, target.native)
+    static func liveImages(_ targets: [Self], screen: OverflowScreen) -> [(Self, OverflowSurface)] {
+        // Discovery may predate the click. Revalidate source IDs and owners
+        // without rescanning the AX trees or sampling unrelated windows.
+        guard !targets.isEmpty, !Task.isCancelled else { return [] }
+        var slots = targets.flatMap { [$0.native, $0.alternate].compactMap { $0 } }
+        for target in targets where target.presentation.id != target.native.id &&
+            target.presentation.id != target.alternate?.id {
+            slots.append(target.presentation)
         }
+        let current = OverflowSlot.current(slots)
+        let pairs = targets.map { $0.sources(current, screen: screen) }
         var reader = OverflowSurfaceReader()
         let frames = capture(pairs, reader: &reader)
-        return zip(targets, pairs).compactMap { item, pair in
+        let images: [(Self, OverflowSurface)] = zip(targets, pairs).compactMap { item, pair in
+            guard !Task.isCancelled, let local = current[item.presentation.id],
+                screen.frame.contains(local.rect) else { return nil }
             var target = item
             if let slot = pair.first, let image = frames[slot.id] { return (target, image) }
             if let slot = pair.second, let image = frames[slot.id] {
@@ -188,10 +196,18 @@ struct OverflowTarget: @unchecked Sendable {
                 return (target, image)
             }
             if item.presentation.id != item.native.id, item.presentation.id != item.alternate?.id,
-                let image = reader.read(item.presentation) {
+                let image = reader.read(local) {
                 return (target, image)
             }
             return nil
+        }
+        // A newly displayed privacy indicator may reflow the row during the
+        // first read. Reject only crops whose own source moved or disappeared.
+        guard !images.isEmpty, !Task.isCancelled else { return [] }
+        let after = OverflowSlot.current(slots)
+        return images.filter { item, image in
+            guard let source = current[image.sourceID], let local = after[item.presentation.id] else { return false }
+            return source == after[image.sourceID] && screen.frame.contains(local.rect)
         }
     }
     func sameItem(as other: OverflowTarget) -> Bool {
