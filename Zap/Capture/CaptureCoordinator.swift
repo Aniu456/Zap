@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 @MainActor
@@ -22,7 +23,13 @@ final class CaptureCoordinator {
         case presenting(UUID)
     }
 
-    private(set) var state: State = .idle
+    @Published private(set) var state: State = .idle
+    var acquiringImages: AnyPublisher<Bool, Never> {
+        $state.map { state in
+            if case .acquiring = state { return true }
+            return false
+        }.removeDuplicates().eraseToAnyPublisher()
+    }
     var isActive: Bool { state != .idle }
     var reservesToolShortcuts: Bool { isActive && presentation?.isChoosingSaveLocation != true }
     private var acquisition: Task<Void, Never>?

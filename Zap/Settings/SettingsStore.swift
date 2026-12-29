@@ -19,13 +19,12 @@ final class SettingsStore: ObservableObject {
     private let translationKey = "zap.hotkey.translationBeta"
     private let translationPairKey = "zap.translation.pair"
 
-    @Published private(set) var overflowEnabled: Bool
-    @Published private(set) var overflowHotkey: HotkeyChord?
-    @Published private(set) var overflowWarning: String?
-    private let overflowKey = "zap.menuBar.overflow"
-    private let overflowHotkeyKey = "zap.hotkey.overflow"
-    private let replaceOverflow: (HotkeyChord?, HotkeyChord?) -> Bool
-    private var activeOverflowChord: HotkeyChord? { overflowEnabled ? overflowHotkey : nil }
+    // The former proxy UI and its shortcut are retired. Never opt users into
+    // observing native menu bar interactions based on their old preference.
+    @Published private(set) var overflowDismissalEnabled: Bool
+    private let overflowDismissalKey = "zap.menuBar.dismissNativeOverflow"
+    @Published private(set) var inlineOverflowEnabled: Bool
+    private let inlineOverflowKey = "zap.menuBar.inlineOverflow"
 
     @Published private(set) var launcherWarning: String?
     @Published private(set) var clipboardWarning: String?
@@ -45,22 +44,17 @@ final class SettingsStore: ObservableObject {
     private let clipboardKey = "zap.hotkey.clipboard"
     private let captureKey = "zap.hotkey.capture"
 
-    convenience init(defaults: UserDefaults = .standard, spotlight: SpotlightShortcut = .system,
-                     replaceLauncher: @escaping (HotkeyChord, HotkeyChord) -> Bool = HotkeyManager.shared.replaceLauncher) {
-        self.init(defaults: defaults, spotlight: spotlight, replaceOverflow: HotkeyManager.shared.replaceOverflow,
-                  replaceLauncher: replaceLauncher)
-    }
-
-    init(defaults: UserDefaults, spotlight: SpotlightShortcut,
-         replaceOverflow: @escaping (HotkeyChord?, HotkeyChord?) -> Bool,
-         replaceLauncher: @escaping (HotkeyChord, HotkeyChord) -> Bool) {
+    init(defaults: UserDefaults = .standard, spotlight: SpotlightShortcut = .system,
+         replaceLauncher: @escaping (HotkeyChord, HotkeyChord) -> Bool = HotkeyManager.shared.replaceLauncher) {
         self.replaceLauncher = replaceLauncher
-        self.replaceOverflow = replaceOverflow
         self.defaults = defaults
         self.spotlight = spotlight
-        overflowEnabled = MenuBarOverflowController.isSupported && defaults.bool(forKey: overflowKey)
-        overflowHotkey = defaults.object(forKey: overflowHotkeyKey) == nil
-            ? .overflowDefault : Self.load(defaults, key: overflowHotkeyKey)
+        overflowDismissalEnabled = MenuBarOverflowController.supportsDismissal && defaults.bool(forKey: overflowDismissalKey)
+        if #unavailable(macOS 27) {
+            inlineOverflowEnabled = defaults.bool(forKey: inlineOverflowKey)
+        } else {
+            inlineOverflowEnabled = false
+        }
         previousLauncher = Self.load(defaults, key: previousKey)
         let launcher = Self.load(defaults, key: launcherKey) ?? .launcherDefault
         var clipboard = Self.load(defaults, key: clipboardKey) ?? .clipboardDefault
@@ -86,43 +80,16 @@ final class SettingsStore: ObservableObject {
         translationPair = Self.loadPair(defaults)
     }
 
-    func setOverflowEnabled(_ enabled: Bool) {
-        guard MenuBarOverflowController.isSupported, enabled != overflowEnabled else { return }
-        if !enabled { _ = replaceOverflow(nil, activeOverflowChord) }
-        overflowEnabled = enabled
-        defaults.set(enabled, forKey: overflowKey)
-        overflowWarning = nil
-        if enabled { registerOverflowHotkey() }
+    func setOverflowDismissalEnabled(_ enabled: Bool) {
+        guard MenuBarOverflowController.supportsDismissal, enabled != overflowDismissalEnabled else { return }
+        overflowDismissalEnabled = enabled
+        defaults.set(enabled, forKey: overflowDismissalKey)
     }
 
-    func registerOverflowHotkey() {
-        guard let chord = activeOverflowChord else { return }
-        if overflowConflicts(chord) {
-            overflowWarning = L10n.hotkeyConflict
-        } else {
-            overflowWarning = replaceOverflow(chord, nil) ? nil : L10n.hotkeyRejected
-        }
-    }
-
-    private func overflowConflicts(_ chord: HotkeyChord) -> Bool {
-        [launcherHotkey, clipboardHotkey, captureHotkey].contains(chord) ||
-            translationHotkey == chord || appShortcuts.contains { $0.chord == chord }
-    }
-
-    func setOverflowHotkey(_ chord: HotkeyChord?) {
-        if let chord, overflowConflicts(chord) {
-            overflowWarning = L10n.hotkeyConflict
-            return
-        }
-        guard !overflowEnabled || replaceOverflow(chord, overflowHotkey) else {
-            overflowWarning = L10n.hotkeyRejected
-            return
-        }
-        overflowHotkey = chord
-        overflowWarning = nil
-        // An absent preference uses the default. A cleared shortcut stays unbound.
-        if let chord { save(chord, key: overflowHotkeyKey) }
-        else { defaults.set(false, forKey: overflowHotkeyKey) }
+    func setInlineOverflowEnabled(_ enabled: Bool) {
+        guard #unavailable(macOS 27), enabled != inlineOverflowEnabled else { return }
+        inlineOverflowEnabled = enabled
+        defaults.set(enabled, forKey: inlineOverflowKey)
     }
 
     func setTranslationPair(first: String? = nil, second: String? = nil) {
@@ -171,7 +138,7 @@ final class SettingsStore: ObservableObject {
 
     func setApplicationHotkey(_ chord: HotkeyChord, for id: String) {
         guard let index = appShortcuts.firstIndex(where: { $0.id == id }) else { return }
-        if translationHotkey == chord || activeOverflowChord == chord ||
+        if translationHotkey == chord ||
             [launcherHotkey, clipboardHotkey, captureHotkey].contains(chord) ||
             appShortcuts.contains(where: { $0.id != id && $0.chord == chord }) {
             appWarnings[id] = L10n.hotkeyConflict
@@ -308,7 +275,7 @@ final class SettingsStore: ObservableObject {
     }
 
     func setTranslationHotkey(_ chord: HotkeyChord?) {
-        if let chord, activeOverflowChord == chord || [launcherHotkey, clipboardHotkey, captureHotkey].contains(chord) ||
+        if let chord, [launcherHotkey, clipboardHotkey, captureHotkey].contains(chord) ||
             appShortcuts.contains(where: { $0.chord == chord }) {
             translationWarning = L10n.hotkeyConflict
             return
@@ -329,10 +296,6 @@ final class SettingsStore: ObservableObject {
 
     func restoreDefaultHotkeys() {
         let assignedChords = Set(appShortcuts.compactMap(\.chord))
-        if overflowEnabled, assignedChords.contains(.overflowDefault) {
-            overflowWarning = L10n.hotkeyConflict
-            return
-        }
         if !assignedChords.isDisjoint(with: [.launcherDefault, .clipboardDefault, .captureDefault]) {
             if assignedChords.contains(.launcherDefault) { launcherWarning = L10n.hotkeyConflict }
             if assignedChords.contains(.clipboardDefault) { clipboardWarning = L10n.hotkeyConflict }
@@ -340,14 +303,12 @@ final class SettingsStore: ObservableObject {
             return
         }
         HotkeyManager.shared.replaceTranslation(nil, previous: translationHotkey)
-        if overflowEnabled { _ = replaceOverflow(nil, overflowHotkey) }
         guard HotkeyManager.shared.commit(
             launcher: .launcherDefault,
             clipboard: .clipboardDefault,
             capture: .captureDefault
         ) else {
             noteTranslationRegistration(ok: HotkeyManager.shared.replaceTranslation(translationHotkey, previous: nil))
-            registerOverflowHotkey()
             launcherWarning = L10n.hotkeyRejected
             clipboardWarning = L10n.hotkeyRejected
             captureWarning = L10n.hotkeyRejected
@@ -357,10 +318,6 @@ final class SettingsStore: ObservableObject {
         launcherHotkey = .launcherDefault
         clipboardHotkey = .clipboardDefault
         captureHotkey = .captureDefault
-        overflowHotkey = .overflowDefault
-        overflowWarning = nil
-        defaults.removeObject(forKey: overflowHotkeyKey)
-        registerOverflowHotkey()
         launcherWarning = nil
         clipboardWarning = nil
         captureWarning = nil
@@ -375,7 +332,7 @@ final class SettingsStore: ObservableObject {
     }
 
     private func conflicts(_ chord: HotkeyChord, with others: HotkeyChord...) -> Bool {
-        translationHotkey == chord || activeOverflowChord == chord ||
+        translationHotkey == chord ||
             others.contains(chord) || appShortcuts.contains { $0.chord == chord }
     }
 

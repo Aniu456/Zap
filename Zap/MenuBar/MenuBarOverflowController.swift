@@ -1,265 +1,166 @@
 import AppKit
+import Carbon
 import Combine
 
+/// Use the system control on 27+. Earlier versions have a separate, opt-in
+/// session that displays the live contents of overflowing status windows.
 @MainActor
 final class MenuBarOverflowController {
     static let shared = MenuBarOverflowController()
-    static var isSupported: Bool {
-        if #available(macOS 27, *) { return false }
-        return true
+
+    static var supportsDismissal: Bool {
+        // Earlier releases either lack the control or reject AXPress on it.
+        if #available(macOS 27.2, *) { return true }
+        return false
     }
 
-    private struct Display {
-        let frame: CGRect
-        let geometry: MenuBarGeometry
-        let menus: [CGRect]
-        let items: [OverflowItem]
-        let handle: MenuBarPanel
-    }
-
-    private weak var statusItem: StatusItemController?
+    private let lookup = MenuBarLookup()
+    private var inline: InlineOverflowSession?
     private var enabledObservation: AnyCancellable?
     private var observers = Set<AnyCancellable>()
-    private var watcher: Task<Void, Never>?
-    private var activation: Task<Void, Never>?
-    private var displays: [Display] = []
-    private var cachedBars: [MenuBarGeometry] = []
-    private var cachedItems: [OverflowItem] = []
-    private var lastLookup = Date.distantPast
-    private var expanded: MenuBarPanel?
-    private var pendingOpen = false
-    private var clickMonitors: [Any] = []
-    private var message: Task<Void, Never>?
+    private var sessionObservers = Set<AnyCancellable>()
+    private var expanded: NativeOverflowButton?
+    private var pending: Task<Void, Never>?
+    private static let clicks: NSEvent.EventTypeMask = [.leftMouseUp, .rightMouseUp, .otherMouseUp]
 
-    func start(statusItem: StatusItemController) {
-        guard Self.isSupported else { return }
-        self.statusItem = statusItem
-        enabledObservation = SettingsStore.shared.$overflowEnabled
-            .combineLatest(AccessibilityPermission.shared.$isTrusted)
-            .map { $0 && $1 }
+    func start(status: StatusItemController?) {
+        guard enabledObservation == nil else { return }
+        if #unavailable(macOS 27) {
+            guard let status else { return }
+            let session = InlineOverflowSession(status: status)
+            inline = session
+            enabledObservation = SettingsStore.shared.$inlineOverflowEnabled
+                .combineLatest(AccessibilityPermission.shared.$isTrusted, ScreenRecordingPermission.shared.$isTrusted,
+                               CaptureController.shared.acquiringImages)
+                .map { enabled, trusted, recording, capturing in enabled && trusted && recording && !capturing }
+                .removeDuplicates()
+                .sink { [weak session] active in
+                    if active { session?.start() } else { session?.stop() }
+                }
+            return
+        }
+        guard Self.supportsDismissal else { return }
+        enabledObservation = SettingsStore.shared.$overflowDismissalEnabled
+            .combineLatest(AccessibilityPermission.shared.$isTrusted, CaptureController.shared.acquiringImages)
+            .map { enabled, trusted, capturing in enabled && trusted && !capturing }
             .removeDuplicates()
             .sink { [weak self] active in
                 self?.stopWatching()
-                if active { self?.startWatching() }
+                if active { self?.watch() }
             }
     }
 
     func stop() {
         enabledObservation = nil
+        inline?.stop()
+        inline = nil
         stopWatching()
     }
 
-    private func startWatching() {
-        let workspace = NSWorkspace.shared.notificationCenter
-        let notifications = [
-            workspace.publisher(for: NSWorkspace.didActivateApplicationNotification),
-            workspace.publisher(for: NSWorkspace.activeSpaceDidChangeNotification),
-            workspace.publisher(for: NSWorkspace.didWakeNotification),
-            NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)
-        ]
-        Publishers.MergeMany(notifications).receive(on: DispatchQueue.main).sink { [weak self] _ in
-            self?.dismiss()
-            self?.clearHandles()
-            self?.restart()
-        }.store(in: &observers)
-        restart()
-    }
-
     private func stopWatching() {
-        watcher?.cancel()
-        watcher = nil
-        activation?.cancel()
-        activation = nil
         observers.removeAll()
-        dismiss()
-        clearHandles()
-        cachedBars.removeAll()
-        cachedItems.removeAll()
-        lastLookup = .distantPast
+        reset()
     }
 
-    private func clearHandles() {
-        for display in displays { display.handle.orderOut(nil) }
-        displays.removeAll()
+    private func reset() {
+        pending?.cancel()
+        pending = nil
+        expanded = nil
+        sessionObservers.removeAll()
     }
 
-    /// AX is significantly slower than checking window positions. Reuse matches until
-    /// the row changes, with an occasional refresh for apps that reuse the same slot.
-    private func restart(immediate: Bool = false) {
-        watcher?.cancel()
-        watcher = Task(priority: .utility) {
-            if !immediate { try? await Task.sleep(for: .milliseconds(220)) }
-            var firstPass = true
-            while !Task.isCancelled {
-                await refresh(reposition: firstPass)
-                firstPass = false
-                try? await Task.sleep(for: .seconds(2), tolerance: .milliseconds(350))
-            }
-        }
+    private func watch() {
+        let workspace = NSWorkspace.shared.notificationCenter
+        let changes = [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didActivateApplicationNotification,
+                       NSWorkspace.willSleepNotification, NSWorkspace.screensDidSleepNotification,
+                       NSWorkspace.sessionDidResignActiveNotification]
+        Publishers.MergeMany(changes.map { workspace.publisher(for: $0) })
+            .merge(with: NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.reset() }
+            .store(in: &observers)
+
+        guard let clicks = NSEvent.addGlobalMonitorForEvents(matching: Self.clicks, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.clicked(event) }
+        }) else { return }
+        AnyCancellable { NSEvent.removeMonitor(clicks) }.store(in: &observers)
     }
 
-    private func refresh(reposition: Bool) async {
-        guard let height = NSScreen.screens.first?.frame.height else { return }
-        let windows = await MenuBarLookup.windows(primaryHeight: height)
-        guard !Task.isCancelled else { return }
-        let screens = NSScreen.screens.compactMap { screen -> (CGRect, MenuBarGeometry)? in
-            guard let geometry = MenuBarGeometry(
-                screen: screen.frame, leftEnd: screen.auxiliaryTopLeftArea?.maxX,
-                rightStart: screen.auxiliaryTopRightArea?.minX, windows: windows
-            ) else { return nil }
-            return (screen.frame, geometry)
-        }
-        let bars = screens.map(\.1)
-        let changed = bars != cachedBars
-        let expired = !bars.isEmpty && expanded == nil &&
-            Date().timeIntervalSince(lastLookup) > (cachedItems.isEmpty ? 8 : 45)
-        guard reposition || changed || expired || pendingOpen else { return }
-        if changed {
-            if expanded != nil { dismiss() }
-            clearHandles()
-        }
-        if bars.isEmpty {
-            cachedBars = []
-            cachedItems = []
-        } else {
-            let workspace = NSWorkspace.shared
-            let front = workspace.frontmostApplication?.processIdentifier ?? getpid()
-            async let menus = MenuBarLookup.menuFrames(pid: front, primaryHeight: height)
-            if changed || expired || (pendingOpen && cachedItems.isEmpty) {
-                let pids = workspace.runningApplications.filter {
-                    $0.processIdentifier != getpid() && $0.activationPolicy != .prohibited
-                }.map(\.processIdentifier)
-                var items = await MenuBarLookup.find(in: bars, pids: pids, primaryHeight: height)
-                guard !Task.isCancelled else { return }
-                if let frame = statusItem?.frame, let slot = bars.lazy.compactMap({ $0.slot(for: frame) }).first {
-                    items.append(.zap(slot: slot))
+    private func clicked(_ event: NSEvent) {
+        guard let point = event.cgEvent?.location else { return }
+        if let expanded {
+            switch expanded.click(at: point) {
+            case .systemToggle:
+                reset() // The user's second click belongs entirely to macOS.
+                return
+            case .menuBar:
+                return // Let the original items handle clicks.
+            case .outside:
+                guard MenuBarGeometry.at(point) != nil else {
+                    dismiss()
+                    return
                 }
-                cachedBars = bars
-                cachedItems = items
-                lastLookup = Date()
+                // A click in another menu bar can open its own overflow.
+                // Forget the old screen before inspecting the new click.
+                reset()
             }
-            let frames = await menus
-            guard !Task.isCancelled, expanded == nil else { return }
-            update(screens: screens, items: cachedItems, menus: frames)
         }
-        if pendingOpen {
-            pendingOpen = false
-            if let display = preferredDisplay { present(display, keyboard: true) }
-            else { notify(L10n.overflowMissing) }
-        }
-    }
-
-    private func update(screens: [(CGRect, MenuBarGeometry)], items: [OverflowItem], menus: [CGRect]) {
-        clearHandles()
-        for (screen, bar) in screens {
-            let matched = bar.hidden.compactMap { slot in items.first { $0.slot == slot } }
-            guard !matched.isEmpty else { continue }
-            let end = menus.filter { $0.intersects(bar.bar) }.map(\.maxX).max()
-            let frame = bar.handle(menuEnd: end)
-            let handle = MenuBarPanel(frame: frame, floating: !frame.intersects(bar.bar))
-            handle.setExpanded(false)
-            handle.onSelect = { [weak self] _ in
-                guard let self, let display = self.displays.first(where: { $0.frame == screen }) else { return }
-                if self.expanded != nil { self.dismiss() }
-                else { self.present(display, keyboard: false) }
-            }
-            displays.append(Display(frame: screen, geometry: bar, menus: menus, items: matched, handle: handle))
-            handle.orderFrontRegardless()
+        pending?.cancel()
+        guard event.type == .leftMouseUp, !event.modifierFlags.contains(.command),
+              let bar = MenuBarGeometry.at(point), point.x >= (bar.rightStart ?? bar.row.minX),
+              let pid = agentPID else { return }
+        pending = Task {
+            defer { if !Task.isCancelled { pending = nil } }
+            // Let macOS finish changing the button's state and laying out the row.
+            try? await Task.sleep(for: .milliseconds(120))
+            guard !Task.isCancelled,
+                  let button = await lookup.expandedButton(at: point, on: bar, agentPID: pid),
+                  !Task.isCancelled, MenuBarGeometry.at(point) == bar, pid == agentPID else { return }
+            expanded = button
+            observeDismissal()
         }
     }
 
-    private var preferredDisplay: Display? {
-        displays.first { $0.frame.contains(NSEvent.mouseLocation) } ?? displays.first
+    private var agentPID: pid_t? {
+        let agents = NSRunningApplication.runningApplications(withBundleIdentifier: NativeOverflowButton.agentID)
+        return agents.count == 1 ? agents.first?.processIdentifier : nil
     }
 
-    func toggle() {
-        guard SettingsStore.shared.overflowEnabled, !CaptureController.shared.reservesToolShortcuts else { return }
-        if expanded != nil || pendingOpen { dismiss(); return }
-        AccessibilityPermission.shared.refresh()
-        guard AccessibilityPermission.shared.isTrusted else {
-            SettingsWindowController.shared.show()
-            return
+    private func observeDismissal() {
+        // Observe Escape only during a confirmed session. Never consume input.
+        if let keys = NSEvent.addGlobalMonitorForEvents(matching: .keyDown, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.keyDown(event) }
+        }) {
+            AnyCancellable { NSEvent.removeMonitor(keys) }.store(in: &sessionObservers)
         }
-        if let display = preferredDisplay {
-            present(display, keyboard: true)
-        } else {
-            pendingOpen = true
-            restart(immediate: true)
-        }
-    }
-
-    private func present(_ display: Display, keyboard: Bool) {
-        guard !CaptureController.shared.reservesToolShortcuts else { return }
-        dismiss()
-        if PaletteController.shared.isPresented { PaletteController.shared.hide() }
-        if #available(macOS 14.4, *) { TranslationWindowController.shared.dismiss() }
-        let layout = display.geometry.strip(count: display.items.count, handle: display.handle.frame,
-                                            screen: display.frame, menus: display.menus)
-        let panel = MenuBarPanel(frame: layout.frame, floating: layout.floating, interactive: true)
-        panel.populate(display.items, layout: layout, keyboard: keyboard)
-        panel.onSelect = { [weak self] index in self?.activate(display.items[index], bar: display.geometry.bar) }
-        panel.onDismiss = { [weak self] in self?.dismiss() }
-        expanded = panel
-        display.handle.setExpanded(true)
-        panel.orderFrontRegardless()
-        panel.makeKey()
-        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        if let global = NSEvent.addGlobalMonitorForEvents(matching: mask, handler: { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismiss() }
-        }) { clickMonitors.append(global) }
-        if let local = NSEvent.addLocalMonitorForEvents(matching: mask, handler: { [weak self] event in
+        if let local = NSEvent.addLocalMonitorForEvents(matching: Self.clicks.union(.keyDown), handler: { [weak self] event in
             MainActor.assumeIsolated {
-                if event.window !== self?.expanded && event.window !== display.handle { self?.dismiss() }
+                if event.type == .keyDown { self?.keyDown(event) }
+                else { self?.clicked(event) }
             }
             return event
-        }) { clickMonitors.append(local) }
-    }
-
-    func dismiss() {
-        pendingOpen = false
-        message?.cancel()
-        message = nil
-        for monitor in clickMonitors { NSEvent.removeMonitor(monitor) }
-        clickMonitors.removeAll()
-        guard let expanded else { return }
-        self.expanded = nil
-        expanded.onDismiss = nil
-        expanded.orderOut(nil)
-        for display in displays { display.handle.setExpanded(false) }
-    }
-
-    private func activate(_ item: OverflowItem, bar: CGRect) {
-        dismiss()
-        activation?.cancel()
-        activation = Task {
-            await Task.yield()
-            guard !Task.isCancelled else { return }
-            if item.pid == getpid() {
-                statusItem?.showMenu(at: CGPoint(x: item.slot.midX, y: bar.minY))
-            } else if await item.action?.press(ownerPID: item.pid) != true, !Task.isCancelled {
-                notify(L10n.overflowFailed)
-                lastLookup = .distantPast
-                restart()
-            }
+        }) {
+            AnyCancellable { NSEvent.removeMonitor(local) }.store(in: &sessionObservers)
         }
     }
 
-    private func notify(_ text: String) {
-        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) else { return }
-        message?.cancel()
-        let label = NSTextField(labelWithString: text)
-        label.font = .systemFont(ofSize: 13)
-        label.sizeToFit()
-        let rect = CGRect(x: screen.frame.midX - label.frame.width / 2 - 14, y: screen.visibleFrame.maxY - 52,
-                          width: label.frame.width + 28, height: label.frame.height + 16)
-        let panel = MenuBarPanel(frame: rect, floating: true)
-        label.setFrameOrigin(CGPoint(x: 14, y: 8))
-        panel.contentView?.addSubview(label)
-        panel.ignoresMouseEvents = true
-        panel.orderFrontRegardless()
-        message = Task {
-            try? await Task.sleep(for: .seconds(2))
-            panel.orderOut(nil)
+    private func keyDown(_ event: NSEvent) {
+        guard !event.isARepeat, event.keyCode == kVK_Escape else { return }
+        dismiss()
+    }
+
+    private func dismiss() {
+        guard let expected = expanded else { return }
+        guard MenuBarGeometry.at(expected.center) == expected.bar, agentPID == expected.pid else {
+            reset()
+            return
+        }
+        guard pending == nil else { return }
+        pending = Task {
+            let result = await lookup.dismiss(expected)
+            guard !Task.isCancelled else { return }
+            pending = nil
+            if result == .finished { reset() }
         }
     }
 }

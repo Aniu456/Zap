@@ -1,5 +1,6 @@
 import XCTest
 import AppKit
+import Carbon
 @testable import Zap
 
 final class FuzzyMatcherTests: XCTestCase {
@@ -382,17 +383,22 @@ final class AppShortcutTests: XCTestCase {
     func testHostedShortcutReplacementsCheckConflictsAndRestoreTheOldBinding() {
         guard ZapMain.isTestHost else { return XCTFail("Missing test host isolation") }
         let manager = HotkeyManager.shared
+        let app = LaunchableApp(name: "Test", bundleName: nil, path: "/test/Shortcut.app", bundleIdentifier: nil)
+        let appChord = HotkeyChord(keyCode: UInt16(kVK_ANSI_M), modifiers: NSEvent.ModifierFlags([.option, .shift]).rawValue)
+        let shortcut = AppShortcut(app: app, chord: appChord)
         defer {
             manager.replaceTranslation(nil, previous: nil)
-            _ = manager.replaceOverflow(nil, previous: nil)
+            manager.unregisterApplication(app.id)
         }
-        XCTAssertTrue(manager.replaceOverflow(.overflowDefault, previous: nil))
+        XCTAssertTrue(manager.replaceApplicationHotkey(appChord, for: shortcut))
         XCTAssertTrue(manager.replaceTranslation(.captureFallback, previous: nil))
-        XCTAssertFalse(manager.replaceTranslation(.overflowDefault, previous: .captureFallback))
+        XCTAssertFalse(manager.replaceTranslation(appChord, previous: .captureFallback))
         // The rejected replacement must leave the previous translation key reserved.
-        XCTAssertFalse(manager.replaceOverflow(.captureFallback, previous: .overflowDefault))
+        XCTAssertFalse(manager.replaceApplicationHotkey(.captureFallback, for: shortcut))
         XCTAssertTrue(manager.replaceTranslation(nil, previous: .captureFallback))
-        XCTAssertTrue(manager.replaceOverflow(.captureFallback, previous: .overflowDefault))
+        XCTAssertTrue(manager.replaceApplicationHotkey(.captureFallback, for: shortcut))
+        XCTAssertTrue(manager.replaceTranslation(appChord, previous: nil))
+        XCTAssertTrue(manager.replaceTranslation(nil, previous: appChord))
         XCTAssertFalse(manager.replaceTranslation(HotkeyChord(keyCode: 0, modifiers: 0), previous: nil))
     }
 

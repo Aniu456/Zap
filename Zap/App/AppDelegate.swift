@@ -72,8 +72,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = StatusItemController(updater: updaterController)
         FrontmostTracker.shared.start()
         AccessibilityPermission.shared.start()
-        if let statusItem { MenuBarOverflowController.shared.start(statusItem: statusItem) }
         ScreenRecordingPermission.shared.start()
+        MenuBarOverflowController.shared.start(status: statusItem)
         HotkeyManager.shared.start()
         AppIndex.shared.start()
         ClipboardStore.shared.startLoading()

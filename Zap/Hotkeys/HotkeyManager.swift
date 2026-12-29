@@ -22,7 +22,6 @@ final class HotkeyManager {
     static let clipboardID: UInt32 = 2
 
     private static let translationID: UInt32 = 4
-    private static let overflowID: UInt32 = 5
 
     private enum Registration: Equatable {
         case global(EventHotKeyRef)
@@ -85,9 +84,6 @@ final class HotkeyManager {
             if let chord = SettingsStore.shared.translationHotkey {
                 SettingsStore.shared.noteTranslationRegistration(ok: replaceTranslation(chord, previous: nil))
             }
-            if SettingsStore.shared.overflowEnabled {
-                SettingsStore.shared.registerOverflowHotkey()
-            }
             SettingsStore.shared.noteRegistration(
                 launcherOK: result.launcher,
                 clipboardOK: result.clipboard,
@@ -103,10 +99,6 @@ final class HotkeyManager {
     @discardableResult
     func replaceTranslation(_ chord: HotkeyChord?, previous: HotkeyChord?) -> Bool {
         replace(chord, previous: previous, id: Self.translationID)
-    }
-
-    func replaceOverflow(_ chord: HotkeyChord?, previous: HotkeyChord?) -> Bool {
-        replace(chord, previous: previous, id: Self.overflowID)
     }
 
     private func replace(_ chord: HotkeyChord?, previous: HotkeyChord?, id: UInt32) -> Bool {
@@ -205,10 +197,7 @@ final class HotkeyManager {
 
     @MainActor
     private static func perform(_ id: UInt32) {
-        if id != overflowID { MenuBarOverflowController.shared.dismiss() }
         switch id {
-        case overflowID:
-            MenuBarOverflowController.shared.toggle()
         case launcherID, clipboardID:
             guard !CaptureController.shared.reservesToolShortcuts else { return }
             if id == launcherID {

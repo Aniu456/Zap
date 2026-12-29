@@ -383,6 +383,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = Zap/MenuBar/InlineOverflow/WindowIDs.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Debug;
@@ -415,6 +416,7 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_OBJC_BRIDGING_HEADER = Zap/MenuBar/InlineOverflow/WindowIDs.h;
 				SWIFT_VERSION = 5.0;
 			};
 			name = Release;

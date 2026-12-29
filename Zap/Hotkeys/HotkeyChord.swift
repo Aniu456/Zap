@@ -56,11 +56,6 @@ struct HotkeyChord: Codable, Equatable, Hashable, Sendable {
         modifiers: NSEvent.ModifierFlags([.option, .shift]).rawValue
     )
 
-    static let overflowDefault = HotkeyChord(
-        keyCode: UInt16(kVK_ANSI_M),
-        modifiers: NSEvent.ModifierFlags([.option, .shift]).rawValue
-    )
-
     /// Used only when the saved capture chord collides with another saved chord.
     static let captureFallback = HotkeyChord(
         keyCode: UInt16(kVK_ANSI_A),

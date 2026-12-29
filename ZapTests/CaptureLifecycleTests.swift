@@ -114,9 +114,13 @@ final class CaptureLifecycleTests: XCTestCase {
 
     func testCancelledAcquisitionCannotPresentOverNewSession() async throws {
         let h = Harness()
+        var acquiring: [Bool] = []
+        let observation = h.coordinator.acquiringImages.sink { acquiring.append($0) }
+        defer { observation.cancel() }
         await start(h)
         h.coordinator.cancel()
         await start(h)
+        XCTAssertEqual(acquiring, [false, true, false, true])
         try await present(h, request: 1)
         let active = h.coordinator.state
         let returned = expectation(description: "old acquisition returned")
@@ -128,6 +132,7 @@ final class CaptureLifecycleTests: XCTestCase {
         XCTAssertEqual(h.sessions.count, 1)
         XCTAssertEqual(h.failures, 0)
         h.coordinator.cancel()
+        XCTAssertEqual(acquiring, [false, true, false, true, false])
     }
 
     func testOldFailureCannotResetNewAcquisition() async throws {
@@ -168,9 +173,16 @@ final class CaptureLifecycleTests: XCTestCase {
 
     func testPermissionFailureDoesNotStartAcquisition() {
         let h = Harness()
-        h.prepare = { throw ScreenGrabber.CaptureError.noDisplays }
+        var acquiring: [Bool] = []
+        let observation = h.coordinator.acquiringImages.sink { acquiring.append($0) }
+        defer { observation.cancel() }
+        h.prepare = {
+            XCTAssertEqual(acquiring, [false, true], "Overlays must hide before taking a snapshot")
+            throw ScreenGrabber.CaptureError.noDisplays
+        }
         h.coordinator.begin()
         XCTAssertEqual(h.coordinator.state, .idle)
+        XCTAssertEqual(acquiring, [false, true, false])
         XCTAssertEqual(h.failures, 1)
         XCTAssertTrue(h.source.pending.isEmpty)
     }

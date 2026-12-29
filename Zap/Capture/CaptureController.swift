@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import OSLog
 
 @MainActor
@@ -6,6 +7,7 @@ final class CaptureController {
     static let shared = CaptureController()
 
     var reservesToolShortcuts: Bool { coordinator.reservesToolShortcuts }
+    var acquiringImages: AnyPublisher<Bool, Never> { coordinator.acquiringImages }
     private var pins: [PinWindowController] = []
     private let logger = Logger(subsystem: "com.aniu456.Zap", category: "Capture")
     private enum StartupError: Error { case permissionDenied }

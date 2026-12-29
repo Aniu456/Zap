@@ -4,16 +4,35 @@ import AppKit
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let item: NSStatusItem
     private let updater: UpdateController
-    var frame: CGRect? { item.button?.window?.frame }
+    private var placementPrepared = false
+    private static let inlineName = "ZapInlineStatus"
+    private static let positionKey = "NSStatusItem Preferred Position "
 
+    var statusButton: NSStatusBarButton? { item.button }
+    var statusFrame: NSRect? { item.button?.window?.frame }
+
+    /// Only used when the original Zap item itself overflows.
     func showMenu(at point: NSPoint) {
         item.menu?.popUp(positioning: nil, at: point, in: nil)
     }
 
     init(updater: UpdateController) {
         self.updater = updater
+        // Only a default. A position saved by a user's Command-drag wins.
+        let defaults = UserDefaults.standard
+        let originalKey = Self.positionKey + "Item-0"
+        let savedInlinePosition = defaults.object(forKey: Self.positionKey + Self.inlineName)
+        let useInlineName = savedInlinePosition != nil && defaults.object(forKey: originalKey) == nil
+        if #unavailable(macOS 27), SettingsStore.shared.inlineOverflowEnabled {
+            defaults.register(defaults: [originalKey: savedInlinePosition ?? 360])
+            placementPrepared = true
+        }
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
+        if useInlineName {
+            item.autosaveName = NSStatusItem.AutosaveName(Self.inlineName)
+            placementPrepared = true
+        }
         if let button = item.button {
             let image = NSImage(named: "MenuBarIcon")
             image?.isTemplate = true
@@ -27,8 +46,18 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         item.menu = menu
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
-        MenuBarOverflowController.shared.dismiss()
+    /// Handle the first opt-in without re-creating the app's normal menu.
+    func prepareInlinePosition() {
+        guard !placementPrepared else { return }
+        placementPrepared = true
+        let defaults = UserDefaults.standard
+        guard let name = item.autosaveName,
+              defaults.object(forKey: Self.positionKey + name) == nil else { return }
+        defaults.register(defaults: [Self.positionKey + Self.inlineName: 360])
+        item.autosaveName = NSStatusItem.AutosaveName(Self.inlineName)
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         menu.addItem(shortcutItem(L10n.openLauncher, action: #selector(openLauncher), chord: SettingsStore.shared.launcherHotkey))
         menu.addItem(shortcutItem(L10n.openClipboard, action: #selector(openClipboard), chord: SettingsStore.shared.clipboardHotkey))
@@ -38,10 +67,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
                                            chord: SettingsStore.shared.translationHotkey)
             translation.target = TranslationWindowController.shared
             menu.addItem(translation)
-        }
-        if SettingsStore.shared.overflowEnabled {
-            menu.addItem(shortcutItem(L10n.overflowOpen, action: #selector(openOverflow),
-                                      chord: SettingsStore.shared.overflowHotkey))
         }
         menu.addItem(.separator())
 
@@ -107,10 +132,6 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     @objc private func openCapture() {
         CaptureController.shared.begin()
-    }
-
-    @objc private func openOverflow() {
-        DispatchQueue.main.async { MenuBarOverflowController.shared.toggle() }
     }
 
     @objc private func openSettings() {
